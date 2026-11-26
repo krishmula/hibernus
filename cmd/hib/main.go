@@ -13,6 +13,10 @@ const (
 	exitFinished     = 4
 )
 
+// startTrainingProcessCommand is internal and missing from usage. On Linux, hib run starts the
+// training process through it, so it can set up the training process's namespaces first.
+const startTrainingProcessCommand = "_start-training-process"
+
 const usage = `usage: hib <command> [flags]
 
 commands:
@@ -48,6 +52,8 @@ func dispatch(args []string) int {
 		return checkpointCommand(args[1:])
 	case "restore":
 		return restoreCommand(args[1:])
+	case startTrainingProcessCommand:
+		return startTrainingProcess(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return exitOK

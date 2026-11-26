@@ -215,9 +215,7 @@ func trainingProcess(command manifest.Command, socketPath string, output *os.Fil
 	child.Env = append(os.Environ(), protocol.SocketEnv+"="+socketPath, "PYTHONUNBUFFERED=1")
 	child.Stdout = output
 	child.Stderr = output
-	// Its own session, so it has no terminal for CRIU to record. It gets no PID namespace: CUDA
-	// fails in one that shares the host's /proc, and CRIU can't restore one with its own /proc.
-	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	isolate(child)
 	return child
 }
 
