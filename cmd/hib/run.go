@@ -82,7 +82,7 @@ func runCommand(args []string) int {
 		Command: manifest.Command{Argv: command, Cwd: cwd, Env: map[string]string{}},
 		Output:  protocol.OutputPath(*workload),
 	}
-	cfg.Snapshot, cfg.NoSnapshot = processSnapshotter(cfg.Output)
+	cfg.Snapshot, cfg.NoSnapshot = processSnapshotter(cfg.Output, cfg.Store)
 	if bucket != "" {
 		remote, err := remoteFor(context.Background(), bucket)
 		if err != nil {
@@ -200,7 +200,7 @@ func startTraining(cfg supervisor.Config) (*os.Process, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	child := trainingProcess(cfg.Command, protocol.SocketPath(cfg.Workload), output)
+	child := trainingProcess(cfg.Command, protocol.SocketPath(cfg.Workload), output, cfg.Snapshot != nil)
 	if err := child.Start(); err != nil {
 		reader.Close()
 		return nil, nil, err
@@ -209,8 +209,9 @@ func startTraining(cfg supervisor.Config) (*os.Process, *os.File, error) {
 }
 
 // trainingProcess prepares the training process. It reads from /dev/null and writes to output, and
-// its environment tells the training hook where the socket is.
-func trainingProcess(command manifest.Command, socketPath string, output *os.File) *exec.Cmd {
+// its environment tells the training hook where the socket is. With namespaces, it starts in its own
+// PID and mount namespaces, for the process snapshot.
+func trainingProcess(command manifest.Command, socketPath string, output *os.File, namespaces bool) *exec.Cmd {
 	child := exec.Command(command.Argv[0], command.Argv[1:]...)
 	child.Dir = command.Cwd
 	// Python buffers output to a file in large blocks, so without PYTHONUNBUFFERED a print would
@@ -218,9 +219,7 @@ func trainingProcess(command manifest.Command, socketPath string, output *os.Fil
 	child.Env = append(os.Environ(), protocol.SocketEnv+"="+socketPath, "PYTHONUNBUFFERED=1")
 	child.Stdout = output
 	child.Stderr = output
-	// Its own session, so it has no terminal for CRIU to record. It gets no PID namespace: CUDA
-	// fails in one that shares the host's /proc, and CRIU can't restore one with its own /proc.
-	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	isolate(child, namespaces)
 	return child
 }
 
