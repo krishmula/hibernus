@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/krishmula/hibernus/internal/supervisor"
@@ -20,3 +21,9 @@ func processSnapshotter(output string) (supervisor.Snapshotter, string) {
 func restoreProcess(root string) (*os.Process, error) { return nil, errNeedsLinux }
 
 func wake(process *os.Process) error { return errNeedsLinux }
+
+// restoreInRoot exists only on Linux, where restoreProcess starts it.
+func restoreInRoot(args []string) int {
+	fmt.Fprintln(os.Stderr, "hib: "+restoreInRootCommand+" runs only on Linux")
+	return exitBadCommand
+}

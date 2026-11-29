@@ -27,8 +27,9 @@ func isolate(child *exec.Cmd) {
 	child.Path = "/proc/self/exe" // this hib, read through the host's /proc before the child starts
 }
 
-// startTrainingProcess runs as PID 1 of the new namespaces. It gives them their own /proc, then
-// replaces itself with the training script, which keeps PID 1, the namespaces, and the new /proc.
+// startTrainingProcess runs as PID 1 of the new namespaces. It gives them their own /proc, keeps
+// only the mounts in keptMounts, and reopens its input and output. Then it replaces itself with the
+// training script, which keeps PID 1, the namespaces, and the mounts.
 // args are the program's path, then its argv.
 func startTrainingProcess(args []string) int {
 	if len(args) < 2 {
@@ -37,6 +38,10 @@ func startTrainingProcess(args []string) int {
 	}
 	if err := mountOwnProc(); err != nil {
 		fmt.Fprintf(os.Stderr, "hib: give the training process its own /proc: %v\n", err)
+		return exitFailed
+	}
+	if err := dropOtherMounts(); err != nil {
+		fmt.Fprintf(os.Stderr, "hib: trim the training process's mounts: %v\n", err)
 		return exitFailed
 	}
 	if err := reopenStdio(); err != nil {
@@ -62,6 +67,23 @@ func mountOwnProc() error {
 	// The kernel ties a new procfs to the PID namespace of the process that mounts it: this one.
 	if err := syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
 		return fmt.Errorf("mount /proc: %w", err)
+	}
+	return nil
+}
+
+// dropOtherMounts detaches every mount in this mount namespace except keptMounts. The namespace is a
+// private copy, so the host keeps all of its mounts.
+func dropOtherMounts() error {
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	for _, point := range mountsToDrop(string(mountinfo)) {
+		// EINVAL: no longer a mount point, as when two mounts shared this point and an earlier
+		// detach took both.
+		if err := syscall.Unmount(point, syscall.MNT_DETACH); err != nil && err != syscall.EINVAL {
+			return fmt.Errorf("detach %s: %w", point, err)
+		}
 	}
 	return nil
 }

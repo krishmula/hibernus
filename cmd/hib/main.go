@@ -17,6 +17,9 @@ const (
 // training process through it, so it can set up the training process's namespaces first.
 const startTrainingProcessCommand = "_start-training-process"
 
+// restoreInRootCommand is internal too. hib restore runs criu restore through it, on a bare copy of /.
+const restoreInRootCommand = "_restore-in-root"
+
 const usage = `usage: hib <command> [flags]
 
 commands:
@@ -54,6 +57,8 @@ func dispatch(args []string) int {
 		return restoreCommand(args[1:])
 	case startTrainingProcessCommand:
 		return startTrainingProcess(args[1:])
+	case restoreInRootCommand:
+		return restoreInRoot(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return exitOK

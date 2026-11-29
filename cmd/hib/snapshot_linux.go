@@ -133,8 +133,16 @@ func restoreProcess(root string) (*os.Process, error) {
 	pidFile := filepath.Join(root, "restored.pid")
 	os.Remove(pidFile) // a pid file from an earlier restore would name the wrong process
 	log := filepath.Join(root, "criu-restore.log")
-	out, err := exec.Command("criu", "restore", "-D", filepath.Join(root, imagesDir), "--restore-detached",
-		"--pidfile", pidFile, "-o", log, "-v4").CombinedOutput()
+	// CRIU rebuilds the training process's mount namespace on a bare root: see restoreInRoot.
+	bareRoot, err := os.MkdirTemp("", "hib-root-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(bareRoot) // empty here: the bind mount on it lived in restoreInRoot's namespace
+	restore := exec.Command("/proc/self/exe", restoreInRootCommand, bareRoot, "criu", "restore", "--root", bareRoot,
+		"-D", filepath.Join(root, imagesDir), "--restore-detached", "--pidfile", pidFile, "-o", log, "-v4")
+	restore.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+	out, err := restore.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("criu restore: %v: %s", err, criuReason(log, out))
 	}
@@ -147,6 +155,33 @@ func restoreProcess(root string) (*os.Process, error) {
 		return nil, fmt.Errorf("read the restored process's PID from %q", data)
 	}
 	return os.FindProcess(pid)
+}
+
+// restoreInRoot runs in a private mount namespace that hib restore gave it. It binds / onto
+// bareRoot, then becomes criu restore. CRIU rebuilds the training process's mounts inside --root,
+// so --root must show the files of / with nothing mounted on dev, proc, or sys. --root / fails,
+// because the host's own /dev is already mounted there. A bind without MS_REC brings only the /
+// filesystem, without the mounts on it. The private namespace keeps the bind out of the host's
+// mounts, and it goes away when criu exits. args are bareRoot, then criu's argv.
+func restoreInRoot(args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "hib: "+restoreInRootCommand+" needs a directory and a command")
+		return exitBadCommand
+	}
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "hib: make the mounts private: %v\n", err)
+		return exitFailed
+	}
+	if err := syscall.Mount("/", args[0], "", syscall.MS_BIND, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "hib: bind / onto %s: %v\n", args[0], err)
+		return exitFailed
+	}
+	path, err := exec.LookPath(args[1])
+	if err == nil {
+		err = syscall.Exec(path, args[1:], os.Environ()) // returns only on failure
+	}
+	fmt.Fprintf(os.Stderr, "hib: start %s: %v\n", args[1], err)
+	return exitFailed
 }
 
 // wake sends SIGCONT, which ends the training hook's wait.
