@@ -107,9 +107,10 @@ Option B, dropping the PID namespace, is no longer needed. Decision 8 is now Yes
 on the restore host no longer forces the fallback. Tested on two g5 hosts, with a second disruption
 and with the old PID deliberately held: losses matched an uninterrupted run at every step.
 
-Known limits of the allow list: the run directory, working directory, and python must sit on a
-kept mount, and a workload loses any data on another disk. A `--store` on a dropped disk breaks the
-application checkpoint, because the training hook can't see the folder it must write into.
+Known limits of the allow list: the working directory and python must sit on a kept mount, and a
+workload loses any data on another disk. The run directory and `--store` must sit on the filesystem
+mounted at `/`. When either doesn't, as with a `--store` on the local NVMe disk, `hib` now skips the
+process snapshot and its namespaces, with a warning, so the application checkpoint still works.
 
 ### An open file remembers its mount, not just its path
 

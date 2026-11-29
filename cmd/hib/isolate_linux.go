@@ -9,17 +9,19 @@ import (
 	"syscall"
 )
 
-// isolate starts the training process in its own session. As root, it also makes the training
-// process PID 1 of a new PID namespace, so that criu restore can give it the same PID on the
-// restore host. Without root, CRIU can't run, so hib makes no process snapshot and needs no namespace.
+// isolate starts the training process in its own session. With namespaces, which hib asks for only
+// when it can make a process snapshot, it also makes the training process PID 1 of a new PID
+// namespace, so that criu restore can give it the same PID on the restore host. Without a process
+// snapshot, the namespaces buy nothing, and a root user without CAP_SYS_ADMIN, as in most
+// containers, can't create them.
 //
 // A new PID namespace needs its own /proc. The host's /proc lists processes by their host PIDs, so
 // a process that looks itself up by its PID in the namespace finds nothing there. CUDA does exactly
 // that when it starts. So the training process also gets a new mount namespace, and starts as a copy
 // of hib that mounts a fresh /proc, then becomes the training script (see startTrainingProcess).
-func isolate(child *exec.Cmd) {
+func isolate(child *exec.Cmd, namespaces bool) {
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if os.Geteuid() != 0 || child.Err != nil {
+	if !namespaces || child.Err != nil {
 		return // child.Err: the command wasn't found, and Start reports it as it is
 	}
 	child.SysProcAttr.Cloneflags = syscall.CLONE_NEWPID | syscall.CLONE_NEWNS

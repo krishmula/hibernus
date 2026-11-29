@@ -24,10 +24,17 @@ const prSetChildSubreaper = 36
 // processSnapshotter returns CRIU when this host can make a process snapshot. Otherwise it says
 // why not, and hib warns that restore points hold only the application checkpoint. On a host with
 // an NVIDIA GPU, it also warns when a training process that uses the GPU can't go into the snapshot.
-func processSnapshotter(output string) (supervisor.Snapshotter, string) {
+// output is the training process's output file, in the run directory, and store holds restore points.
+func processSnapshotter(output, store string) (supervisor.Snapshotter, string) {
 	version, err := criuVersion()
 	if err == nil {
 		err = version.usable()
+	}
+	if err == nil {
+		err = canCreateNamespaces()
+	}
+	if err == nil {
+		err = onRootFilesystem(filepath.Dir(output), store)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hib: no process snapshot, so restore points hold only the application checkpoint: %v\n", err)
@@ -51,6 +58,72 @@ func criuVersion() (criuRelease, error) {
 		return criuRelease{}, fmt.Errorf("run criu --version: %v", err)
 	}
 	return parseCRIUVersion(string(out))
+}
+
+// capSysAdmin is CAP_SYS_ADMIN from linux/capability.h.
+const capSysAdmin = 21
+
+// canCreateNamespaces requires CAP_SYS_ADMIN, which the training process's PID and mount namespaces
+// and CRIU both need. A container's root user usually lacks it.
+func canCreateNamespaces() error {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if hex, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			caps, err := strconv.ParseUint(strings.TrimSpace(hex), 16, 64)
+			if err != nil {
+				return fmt.Errorf("read CapEff from /proc/self/status: %v", err)
+			}
+			if caps&(1<<capSysAdmin) == 0 {
+				return errors.New("hib lacks CAP_SYS_ADMIN, as in a container without privileges")
+			}
+			return nil
+		}
+	}
+	return errors.New("/proc/self/status has no CapEff line")
+}
+
+// onRootFilesystem requires each folder to sit on the filesystem mounted at /. The training process
+// keeps other mounts, such as /run and /dev/shm, but a restore gives it CRIU's own copies of them,
+// not the restore host's. A restored training hook would then miss the new Supervisor's socket in
+// the run directory, and write later application checkpoints where hib doesn't look. A folder that
+// doesn't exist yet counts as the nearest folder above it that does.
+func onRootFilesystem(dirs ...string) error {
+	root, err := deviceOf("/")
+	if err != nil {
+		return err
+	}
+	for _, dir := range dirs {
+		dev, err := deviceOf(dir)
+		if err != nil {
+			return err
+		}
+		if dev != root {
+			return fmt.Errorf("%s is not on the filesystem mounted at /; the run directory (HIB_RUN_DIR) and --store must be", dir)
+		}
+	}
+	return nil
+}
+
+// deviceOf returns the device of path, or of the nearest folder above it that exists.
+func deviceOf(path string) (uint64, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		var st syscall.Stat_t
+		err := syscall.Stat(path, &st)
+		if err == nil {
+			return uint64(st.Dev), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || path == "/" {
+			return 0, fmt.Errorf("stat %s: %w", path, err)
+		}
+		path = filepath.Dir(path)
+	}
 }
 
 // hostHasGPU reports whether the NVIDIA driver is loaded.

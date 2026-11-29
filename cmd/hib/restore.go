@@ -59,7 +59,7 @@ func restoreCommand(args []string) int {
 	}
 
 	cfg := supervisor.Config{Workload: m.Workload, Store: storeDir, Command: m.Command, Remote: remote, Output: protocol.OutputPath(m.Workload)}
-	cfg.Snapshot, cfg.NoSnapshot = processSnapshotter(cfg.Output)
+	cfg.Snapshot, cfg.NoSnapshot = processSnapshotter(cfg.Output, cfg.Store)
 	// The process snapshot first. It brings back the training process exactly as it was.
 	code, err := superviseSnapshot(cfg, resume, root, m)
 	if err == nil || errors.Is(err, errCanceled) {
