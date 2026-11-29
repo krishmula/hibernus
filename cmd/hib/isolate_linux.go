@@ -39,6 +39,10 @@ func startTrainingProcess(args []string) int {
 		fmt.Fprintf(os.Stderr, "hib: give the training process its own /proc: %v\n", err)
 		return exitFailed
 	}
+	if err := reopenStdio(); err != nil {
+		fmt.Fprintf(os.Stderr, "hib: reopen the training process's input and output: %v\n", err)
+		return exitFailed
+	}
 	err := syscall.Exec(args[0], args[1:], os.Environ()) // returns only on failure
 	fmt.Fprintf(os.Stderr, "hib: start %s: %v\n", args[0], err)
 	return exitFailed
@@ -58,6 +62,29 @@ func mountOwnProc() error {
 	// The kernel ties a new procfs to the PID namespace of the process that mounts it: this one.
 	if err := syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
 		return fmt.Errorf("mount /proc: %w", err)
+	}
+	return nil
+}
+
+// reopenStdio opens /dev/null and the output file again, by path, in place of the copies hib
+// opened. hib opened them in the host's mount namespace, so they sit on host mounts that this mount
+// namespace only has copies of, and criu dump can't find their mounts.
+func reopenStdio() error {
+	for fd, flags := range []int{os.O_RDONLY, os.O_WRONLY | os.O_APPEND, os.O_WRONLY | os.O_APPEND} {
+		path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+		if err != nil {
+			return err
+		}
+		reopened, err := syscall.Open(path, flags|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", path, err)
+		}
+		// Dup3 drops O_CLOEXEC on the copy at fd, so the training script keeps it.
+		err = syscall.Dup3(reopened, fd, 0)
+		syscall.Close(reopened)
+		if err != nil {
+			return fmt.Errorf("replace fd %d: %w", fd, err)
+		}
 	}
 	return nil
 }
