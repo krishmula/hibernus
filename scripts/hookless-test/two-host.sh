@@ -5,16 +5,24 @@
 # Usage: two-host.sh <user@host A> <user@host B> [trials]
 set -uo pipefail
 a=$1 b=$2 trials=${3:-6}
-work=/var/tmp/hookless2
 on() { local host=$1; shift; ssh "$host" "cd hibernus && sudo scripts/hookless-test/host.sh $*"; }
 now() { date +%s.%N; }
 
 echo "A: $(on "$a" fingerprint)"
 echo "B: $(on "$b" fingerprint)"
-ssh "$a" "sudo rm -rf $work"; ssh "$b" "sudo rm -rf $work"
+# A fresh private directory at the same path on both hosts, since the images are copied by absolute
+# path. mkdir without -p fails if anything is already there, so no other user can plant a symlink.
+work=$(ssh "$a" "sudo mktemp -d /var/tmp/hookless2.XXXXXX") && ssh "$b" "sudo mkdir -m 700 $work" \
+	|| { echo "cannot create the work directory on both hosts"; exit 2; }
+echo "work directory: $work"
 
 for sync in 1 10; do
 	on "$a" reference "$work/ref-$sync" "$sync"; on "$b" reference "$work/ref-$sync" "$sync"
+	for host in "$a" "$b"; do
+		if ! on "$host" losses "$work/ref-$sync" | grep -qx 'done'; then
+			echo "uninterrupted run on $host did not finish for sync-every $sync; stopping"; exit 2
+		fi
+	done
 	if ! cmp -s <(on "$a" losses "$work/ref-$sync") <(on "$b" losses "$work/ref-$sync"); then
 		echo "uninterrupted runs on A and B differ for sync-every $sync; stopping"; exit 2
 	fi
@@ -25,7 +33,14 @@ fail=0
 for t in $(seq 1 "$trials"); do
 	sync=$(( t % 2 ? 1 : 10 )); dir=$work/t$t
 	pid=$(on "$a" start "$dir" "$sync")
-	until [ "$(on "$a" steps "$dir")" -ge 5 ]; do sleep 0.5; done
+	deadline=$((SECONDS + 600)) started=1
+	until [ "$(on "$a" steps "$dir")" -ge 5 ]; do
+		if ! on "$a" alive "$pid" || [ $SECONDS -ge $deadline ]; then started=0; break; fi
+		sleep 0.5
+	done
+	if [ $started = 0 ]; then
+		echo "trial $t: the trainer exited or hung before step 5"; fail=1; ssh "$a" "sudo kill -9 $pid" 2>/dev/null; continue
+	fi
 	delay=$(awk -v s=$RANDOM 'BEGIN{srand(s); printf "%.2f", 1+rand()*20}'); sleep "$delay"
 	at=$(on "$a" steps "$dir")
 	t0=$(now)

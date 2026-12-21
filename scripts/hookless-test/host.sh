@@ -34,12 +34,15 @@ restore) # <dir>: CRIU restores the trainer on a bare copy of /, as hib restore 
 	rmdir "$bare"
 	cat "$2/restored.pid"
 	;;
+alive) # <pid>: succeeds while the process runs
+	kill -0 "$2" 2>/dev/null
+	;;
 wait) # <pid>
 	while kill -0 "$2" 2>/dev/null; do sleep 0.5; done
 	;;
 losses) # <dir>
-	grep '^step ' "$2/train.log" | sort -n -k2 -u
-	grep -q '^done' "$2/train.log" && echo done
+	grep '^step ' "$2/train.log"
+	grep -q '^done' "$2/train.log" && echo 'done'
 	;;
 fingerprint)
 	echo "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader), $(criu --version | head -1), kernel $(uname -r), packages $(dpkg-query -W -f='${Package} ${Version}\n' | md5sum | cut -c1-12)"
