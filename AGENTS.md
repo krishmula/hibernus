@@ -1,6 +1,19 @@
 # Hibernus
 
+## Working agreement
+
+When introducing a feature or work item, prefix its name with one tag, [P0], [P1], or [P2]. Choose based on what the user still needs to understand about the change, regardless of delivery urgency.
+
 ## Glossary
+
+**P0 (Mission Critical)**:
+The user needs to understand this change now to explain or debug how Hibernus works.
+
+**P1 (Worth Understanding)**:
+The user would benefit from understanding this change and can come back to it later.
+
+**P2 (Glue Code)**:
+The user can skip reading this code.
 
 **Supervisor**:
 The long-running `hib` process for one workload on one host. It starts the training process as its child, and it checkpoints and restores that process on request.
