@@ -23,8 +23,6 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
       - run: make check
       - run: ./scripts/e2e.sh
 
@@ -37,6 +35,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-suffix: cpu-torch
           cache-dependency-glob: python/pyproject.toml
       - name: Install the training hook with CPU PyTorch
         run: |
@@ -62,10 +61,12 @@ jobs:
           AWS_SECRET_ACCESS_KEY: minioadmin
           AWS_DEFAULT_REGION: us-east-1
         run: |
+          mkdir -p /tmp/minio-data && chmod 777 /tmp/minio-data
           docker run -d --name minio -p 9000:9000 \
+            -v /tmp/minio-data:/data \
             -e MINIO_ROOT_USER=minioadmin \
             -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio:latest server /data
+            cgr.dev/chainguard/minio:latest server /data
           for _ in $(seq 30); do
             curl -sf http://localhost:9000/minio/health/live && break
             sleep 0.5
@@ -90,17 +91,17 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
       - name: Install CRIU
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends criu
           sudo criu --version
-      - name: Build hib and venv
-        run: make build venv
+      - name: Build hib, root test binary, and venv
+        run: |
+          make build venv
+          go test -c -o /tmp/hib-cmd.test ./cmd/hib
       - name: Run root namespace tests
-        run: sudo -E env "PATH=$PATH" go test -v -run TestAsRoot ./cmd/hib
+        run: sudo /tmp/hib-cmd.test -test.v -test.run TestAsRoot
       - name: Run CRIU process snapshot e2e
         run: |
           out=$(sudo -E env "PATH=$PATH" ./scripts/e2e.sh)
