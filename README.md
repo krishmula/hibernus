@@ -113,6 +113,7 @@ The [toy loop](examples/toy/train.py) tracks only a step number. The [plain PyTo
 - [System design](docs/design/system-design.md)
 - [Process snapshot design](docs/design/process-snapshot.md)
 - [Restore point and protocol formats](docs/design/data-shapes.md)
-- [Implementation plan and results](docs/design/v1-plan.md)
+- [Roadmap](ROADMAP.md)
+- [Original implementation plan and results](docs/design/v1-plan.md)
 - [Prior art](docs/research/prior-art.md)
 - [Apache 2.0 license](LICENSE)

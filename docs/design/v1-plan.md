@@ -1,5 +1,7 @@
 # v1 plan
 
+> Historical plan. See the [roadmap](../../ROADMAP.md) for current priorities.
+
 Drafted on 2026-11-16. v1 is done when every requirement in section 4 of the system design, F1 to F5 and N1 to N9, passes its test on an EC2 G5 host, and the demo runs end to end.
 
 ## How the work runs
