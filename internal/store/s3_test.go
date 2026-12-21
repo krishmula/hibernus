@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -223,7 +224,15 @@ func keysOf(objects map[string]fakeObject) []string {
 	return keys
 }
 
+func withFastConflictRetry(t *testing.T) {
+	t.Helper()
+	prev := conflictRetryDelay
+	conflictRetryDelay = time.Millisecond
+	t.Cleanup(func() { conflictRetryDelay = prev })
+}
+
 func TestS3PutRetriesWhenS3ReportsAConflict(t *testing.T) {
+	withFastConflictRetry(t)
 	fake := newFakeS3()
 	fake.conflicts = 2
 	st := &S3{API: fake, Bucket: "bucket"}
@@ -239,6 +248,7 @@ func TestS3PutRetriesWhenS3ReportsAConflict(t *testing.T) {
 }
 
 func TestS3PutGivesUpWhenConflictsKeepComing(t *testing.T) {
+	withFastConflictRetry(t)
 	fake := newFakeS3()
 	fake.conflicts = 100
 	st := &S3{API: fake, Bucket: "bucket"}
