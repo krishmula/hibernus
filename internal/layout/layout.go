@@ -1,7 +1,7 @@
 // Package layout says where a restore point lives, so every other package asks here and never
-// builds the path itself. The local folder is <workload>/step-<K>. In S3 the folder is
-// <workload>/step-<K>-<attempt>: stored files never change, so each checkpoint attempt needs keys
-// that an earlier attempt at the same step, even one cut off halfway, cannot hold.
+// builds the path itself. Both locally and in S3, the folder is <workload>/ckpt-<seq>-<attempt>:
+// stored files never change, so each checkpoint attempt needs its own folder that an earlier
+// attempt at the same sequence, even one cut off halfway, cannot hold.
 package layout
 
 import (
@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const stepPrefix = "step-"
+const seqPrefix = "ckpt-"
 
 // attemptTime is the first part of an attempt. It sorts as text in time order.
 const attemptTime = "20060102T150405Z"
@@ -27,11 +27,11 @@ var (
 	bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 )
 
-// RestorePoint names one restore point in S3: one checkpoint attempt of a workload at a step.
+// RestorePoint names one restore point: one checkpoint attempt of a workload at a sequence number.
 type RestorePoint struct {
 	Bucket   string
 	Workload string
-	Step     int
+	Sequence int
 	Attempt  string // from NewAttempt
 }
 
@@ -52,17 +52,23 @@ func ValidWorkload(name string) bool {
 // ValidBucket reports whether name is a valid S3 bucket name, in the short form of S3's rule.
 func ValidBucket(name string) bool { return bucketName.MatchString(name) }
 
-func stepDir(step int) string { return stepPrefix + strconv.Itoa(step) } // never padded
+func seqDir(sequence int) string { return seqPrefix + strconv.Itoa(sequence) } // never padded
+
+// Folder returns the restore point's folder name under its workload, such as
+// ckpt-1-20261119T163000Z-3fa94c1e.
+func Folder(sequence int, attempt string) string {
+	return seqDir(sequence) + "-" + attempt
+}
 
 // Key is the restore point's folder relative to the bucket, with forward slashes, such as
-// demo/step-1200-20261119T163000Z-3fa94c1e.
+// demo/ckpt-1-20261119T163000Z-3fa94c1e.
 func (rp RestorePoint) Key() string {
-	return rp.Workload + "/" + stepDir(rp.Step) + "-" + rp.Attempt
+	return rp.Workload + "/" + Folder(rp.Sequence, rp.Attempt)
 }
 
 // LocalDir is the restore point's folder under a local store.
-func LocalDir(store, workload string, step int) string {
-	return filepath.Join(store, workload, stepDir(step))
+func LocalDir(store, workload string, sequence int, attempt string) string {
+	return filepath.Join(store, workload, Folder(sequence, attempt))
 }
 
 // S3URL is the restore point's location in S3. It ends with a slash, because it is a folder.
@@ -70,7 +76,7 @@ func (rp RestorePoint) S3URL() string {
 	return "s3://" + rp.Bucket + "/" + rp.Key() + "/"
 }
 
-// ParseS3URL reads a location such as s3://my-bucket/demo/step-1200-20261119T163000Z-3fa94c1e/.
+// ParseS3URL reads a location such as s3://my-bucket/demo/ckpt-1-20261119T163000Z-3fa94c1e/.
 // It accepts only the folder of one restore point, in the one spelling that S3URL writes, so two
 // names never mean one folder.
 func ParseS3URL(url string) (RestorePoint, error) {
@@ -80,7 +86,7 @@ func ParseS3URL(url string) (RestorePoint, error) {
 	}
 	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 	if len(parts) != 3 {
-		return RestorePoint{}, fmt.Errorf("%q should look like s3://<bucket>/<workload>/step-<K>-<attempt>/, or s3://<bucket>/<workload>/ for the newest", url)
+		return RestorePoint{}, fmt.Errorf("%q should look like s3://<bucket>/<workload>/ckpt-<N>-<attempt>/, or s3://<bucket>/<workload>/ for the newest", url)
 	}
 	bucket, workload, dir := parts[0], parts[1], parts[2]
 	if !bucketName.MatchString(bucket) {
@@ -89,23 +95,23 @@ func ParseS3URL(url string) (RestorePoint, error) {
 	if !ValidWorkload(workload) {
 		return RestorePoint{}, fmt.Errorf("%q: %q is not a valid workload name", url, workload)
 	}
-	step, attempt, ok := ParseFolder(dir)
+	seq, attempt, ok := ParseFolder(dir)
 	if !ok {
-		return RestorePoint{}, fmt.Errorf("%q: %q is not a restore point folder such as step-1200-20261119T163000Z-3fa94c1e", url, dir)
+		return RestorePoint{}, fmt.Errorf("%q: %q is not a restore point folder such as ckpt-1-20261119T163000Z-3fa94c1e", url, dir)
 	}
-	return RestorePoint{Bucket: bucket, Workload: workload, Step: step, Attempt: attempt}, nil
+	return RestorePoint{Bucket: bucket, Workload: workload, Sequence: seq, Attempt: attempt}, nil
 }
 
-// ParseFolder reads a restore point folder name such as step-1200-20261119T163000Z-3fa94c1e. It
+// ParseFolder reads a restore point folder name such as ckpt-1-20261119T163000Z-3fa94c1e. It
 // accepts only the spelling that Key writes, so two names never mean one folder.
-func ParseFolder(name string) (step int, attempt string, ok bool) {
-	rest, ok := strings.CutPrefix(name, stepPrefix)
+func ParseFolder(name string) (sequence int, attempt string, ok bool) {
+	rest, ok := strings.CutPrefix(name, seqPrefix)
 	digits, attempt, ok2 := strings.Cut(rest, "-")
-	step, err := strconv.Atoi(digits)
-	if !ok || !ok2 || err != nil || step < 0 || strconv.Itoa(step) != digits || !attemptName.MatchString(attempt) {
+	sequence, err := strconv.Atoi(digits)
+	if !ok || !ok2 || err != nil || sequence < 1 || strconv.Itoa(sequence) != digits || !attemptName.MatchString(attempt) {
 		return 0, "", false
 	}
-	return step, attempt, true
+	return sequence, attempt, true
 }
 
 // ParseS3Workload reads s3://<bucket>/<workload>/, which names every restore point of a workload.

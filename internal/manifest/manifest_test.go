@@ -7,25 +7,30 @@ import (
 	"testing"
 )
 
-func writeRestorePoint(t *testing.T) (string, Layer) {
+func writeRestorePoint(t *testing.T) (string, Manifest) {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "app"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "process"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "app", "step.json"), []byte(`{"step": 7}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "process", "pages-1.img"), []byte("snapshot bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	files, err := Describe(root, []string{"app/step.json"})
+	files, err := Describe(root, []string{"process/pages-1.img"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := Layer{Status: StatusOK, Files: files}
-	m := Manifest{SchemaVersion: SchemaVersion, Workload: "demo", Step: 7, Layers: Layers{ApplicationCheckpoint: app}}
+	m := Manifest{
+		SchemaVersion: SchemaVersion,
+		Workload:      "demo",
+		Sequence:      2,
+		Output:        "/tmp/hib-0/demo.log",
+		Files:         files,
+	}
 	if err := Write(root, m); err != nil {
 		t.Fatal(err)
 	}
-	return root, app
+	return root, m
 }
 
 func TestWriteThenLoad(t *testing.T) {
@@ -34,10 +39,10 @@ func TestWriteThenLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Workload != "demo" || m.Step != 7 {
-		t.Fatalf("loaded %s at step %d, want demo at step 7", m.Workload, m.Step)
+	if m.Workload != "demo" || m.Sequence != 2 {
+		t.Fatalf("loaded %s at sequence %d, want demo at sequence 2", m.Workload, m.Sequence)
 	}
-	if err := m.Layers.ApplicationCheckpoint.Verify(root); err != nil {
+	if err := m.Verify(root); err != nil {
 		t.Fatalf("Verify of untouched files: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, FileName+".tmp")); !os.IsNotExist(err) {
@@ -46,20 +51,26 @@ func TestWriteThenLoad(t *testing.T) {
 }
 
 func TestVerifyCatchesAChangedFile(t *testing.T) {
-	root, app := writeRestorePoint(t)
-	if err := os.WriteFile(filepath.Join(root, "app", "step.json"), []byte(`{"step": 8}`), 0o644); err != nil {
+	root, m := writeRestorePoint(t)
+	if err := os.WriteFile(filepath.Join(root, "process", "pages-1.img"), []byte("snapshot BYTES"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Verify(root); err == nil || !strings.Contains(err.Error(), "checksum") {
+	if err := m.Verify(root); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("Verify of a changed file = %v, want a checksum error", err)
 	}
 }
 
 func TestVerifyRefusesAPathOutsideTheRestorePoint(t *testing.T) {
 	root, _ := writeRestorePoint(t)
-	outside := Layer{Status: StatusOK, Files: []File{{Path: "../elsewhere"}}}
+	outside := Manifest{Files: []File{{Path: "../elsewhere"}}}
 	if err := outside.Verify(root); err == nil || !strings.Contains(err.Error(), "outside the restore point") {
 		t.Fatalf("Verify of ../elsewhere = %v, want an outside-the-restore-point error", err)
+	}
+}
+
+func TestVerifyRefusesEmptyFiles(t *testing.T) {
+	if err := (Manifest{}).Verify(t.TempDir()); err == nil || !strings.Contains(err.Error(), "no process snapshot files") {
+		t.Fatalf("Verify of empty files = %v, want an error", err)
 	}
 }
 
@@ -71,16 +82,26 @@ func TestLoadRefusesAFolderWithoutAManifest(t *testing.T) {
 
 func TestLoadRefusesAnotherSchemaVersion(t *testing.T) {
 	root := t.TempDir()
-	if err := Write(root, Manifest{SchemaVersion: 1}); err != nil {
+	if err := Write(root, Manifest{SchemaVersion: 2, Sequence: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(root); err == nil || !strings.Contains(err.Error(), "schema_version 1") {
-		t.Fatalf("Load of schema_version 1 = %v, want a schema version error", err)
+	if _, err := Load(root); err == nil || !strings.Contains(err.Error(), "schema_version 2") {
+		t.Fatalf("Load of schema_version 2 = %v, want a schema version error", err)
+	}
+}
+
+func TestLoadRefusesZeroSequence(t *testing.T) {
+	root := t.TempDir()
+	if err := Write(root, Manifest{SchemaVersion: SchemaVersion, Sequence: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(root); err == nil || !strings.Contains(err.Error(), "sequence 0") {
+		t.Fatalf("Load of sequence 0 = %v, want a sequence error", err)
 	}
 }
 
 func TestDifferencesNamesEachValueThatDiffers(t *testing.T) {
-	recorded := Fingerprint{GPU: "NVIDIA A10G", Driver: "550.54.15", CUDA: "12.4", CuDNN: "90100", PyTorch: "2.5.1", Kernel: "6.8.0"}
+	recorded := Fingerprint{GPU: "NVIDIA A10G", Driver: "550.54.15", Kernel: "6.8.0"}
 	if diffs := Differences(recorded, recorded); len(diffs) != 0 {
 		t.Fatalf("Differences of equal fingerprints = %v, want none", diffs)
 	}
@@ -97,8 +118,8 @@ func TestDifferencesNamesEachValueThatDiffers(t *testing.T) {
 }
 
 func TestCompleteNamesEachMissingValue(t *testing.T) {
-	err := Fingerprint{GPU: "none", Driver: "none", CUDA: "none", PyTorch: "none"}.Complete()
-	if err == nil || err.Error() != "the fingerprint has no cudnn, kernel" {
-		t.Fatalf("Complete = %v, want it to name cudnn and kernel", err)
+	err := Fingerprint{GPU: "none"}.Complete()
+	if err == nil || err.Error() != "the fingerprint has no driver, kernel" {
+		t.Fatalf("Complete = %v, want it to name driver and kernel", err)
 	}
 }

@@ -27,10 +27,6 @@ _Avoid_: caller
 Whatever brings up the restore host and runs `hib restore` there, such as an Auto Scaling group, SkyPilot, or a person. It is outside Hibernus.
 _Avoid_: relauncher
 
-**Update boundary**:
-The point in a training step after the optimizer, scheduler, and gradient reset finish, and before the next batch is read. Hibernus checkpoints only here.
-_Avoid_: safe point, optimizer-update boundary
-
 **Host**:
 A Linux computer with an NVIDIA GPU where Hibernus runs.
 _Avoid_: node, box, machine
@@ -48,11 +44,11 @@ An event that takes a host away from a workload, such as a spot reclaim or host 
 _Avoid_: preemption, interruption
 
 **Restore point**:
-The process snapshot and application checkpoint from one checkpoint, plus a manifest. A restore uses one restore point.
+A verified process snapshot from one checkpoint, plus a manifest. A restore uses one restore point.
 _Avoid_: checkpoint (for the pair), save set
 
 **Checkpoint**:
-The act of capturing a workload at an update boundary and writing a restore point. A disruption handler starts one with `hib checkpoint`.
+The act of capturing a running workload and publishing a restore point. A disruption handler starts one with `hib checkpoint`.
 _Avoid_: save, save request
 
 **Workload**:
@@ -63,21 +59,7 @@ _Avoid_: job
 The Linux process, with its DataLoader child processes, that runs a training workload on one host. The Supervisor starts it as its child.
 
 **Process snapshot**:
-The layer of a restore point that holds the training process as the operating system sees it, including GPU memory. CRIU and `cuda-checkpoint` make it, and a restore tries it first.
-
-**Application checkpoint**:
-The layer of a restore point that holds the state the training loop owns, such as the model, optimizer, RNG states, and data position. A restore falls back to it when the process snapshot fails.
-
-**Training hook**:
-A small Hibernus library inside the training process that stops the loop at the update boundary and writes and loads the application checkpoint.
+The OS-level capture of the training process, including GPU memory, made by CRIU and `cuda-checkpoint`.
 
 **Fingerprint**:
-The GPU model and the driver, CUDA, cuDNN, PyTorch, and kernel versions of a host. A restore runs only on a host whose fingerprint matches the checkpoint host's.
-
-**Initialize**:
-The training hook’s first request to the Supervisor, asking whether to begin fresh or load a restore point. Both fresh training and a restore from the application checkpoint use it.
-_Avoid_: start (for this request)
-
-**Restored**:
-The training hook's first request to the Supervisor after a restore from the process snapshot. It tells the Supervisor the step where the training process already is.
-_Avoid_: reconnect (for this request)
+The GPU model, NVIDIA driver version, and Linux kernel release of a host. A restore runs only on a host whose fingerprint matches the checkpoint host's.

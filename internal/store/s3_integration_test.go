@@ -92,29 +92,22 @@ func writeRandomFile(t *testing.T, dir, name string, size, seed int64) (string, 
 }
 
 // makeBigRestorePoint is a restore point whose process snapshot file has the given size.
-func makeBigRestorePoint(t *testing.T, workload string, step int, size int64) string {
+func makeBigRestorePoint(t *testing.T, workload string, sequence int, size int64) string {
 	t.Helper()
 	root := t.TempDir()
-	writeFile(t, root, "app/app.pt", "application checkpoint bytes")
+	writeFile(t, root, "output.log", "training output\n")
 	writeRandomFile(t, root, "process/pages-1.img", size, 3)
-	app, err := manifest.Describe(root, []string{"app/app.pt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	process, err := manifest.Describe(root, []string{"process/pages-1.img"})
+	files, err := manifest.Describe(root, []string{"output.log", "process/pages-1.img"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := manifest.Manifest{
 		SchemaVersion: manifest.SchemaVersion,
 		Workload:      workload,
-		Step:          step,
+		Sequence:      sequence,
 		CreatedAt:     time.Unix(1700000000, 0).UTC(),
-		Command:       manifest.Command{Argv: []string{"python", "train.py"}, Cwd: "/work", Env: map[string]string{}},
-		Layers: manifest.Layers{
-			ApplicationCheckpoint: manifest.Layer{Status: manifest.StatusOK, Files: app},
-			ProcessSnapshot:       manifest.Layer{Status: manifest.StatusOK, Files: process},
-		},
+		Output:        "/tmp/hib-0/" + workload + ".log",
+		Files:         files,
 	}
 	if err := manifest.Write(root, m); err != nil {
 		t.Fatal(err)

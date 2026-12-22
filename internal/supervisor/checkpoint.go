@@ -28,11 +28,12 @@ const maxRetryWait = 5 * time.Second
 
 // attempt is one checkpoint. Every hib checkpoint that arrives while it runs waits for the same answer.
 type attempt struct {
-	root     string        // the restore point folder, chosen at the update boundary
-	appFiles []string      // the application checkpoint, written and waiting for the process snapshot
-	deadline time.Time     // when the attempt gives up; an upload's context ends then
-	done     chan struct{} // closed once result is set
-	result   protocol.CheckpointReply
+	root      string        // local restore point folder
+	sequence  int           // per-workload checkpoint sequence for this attempt
+	attemptID string        // unique attempt suffix (timestamp + random hex)
+	deadline  time.Time     // when the attempt gives up; dump and upload contexts end then
+	done      chan struct{} // closed once result is set
+	result    protocol.CheckpointReply
 }
 
 func newAttempt() *attempt {
@@ -74,8 +75,9 @@ func (s *Supervisor) join(deadline time.Time) *attempt {
 		// Switch state before any checkpoint work, so a second request joins this one.
 		s.state = Checkpointing
 		s.startAttempt(deadline)
+		s.beginCapture(s.attempt)
 	case Restoring:
-		// Queue the checkpoint. initialize begins it when Restoring ends.
+		// Queue the checkpoint. RestoreSucceeded begins it when Restoring ends.
 		if s.attempt == nil {
 			s.startAttempt(deadline)
 		}
@@ -129,26 +131,44 @@ func (s *Supervisor) giveUp(a *attempt) {
 	s.fail("the deadline arrived before the restore point was written")
 }
 
-// pause runs at the first update boundary in Checkpointing. It makes the restore point folder and
-// tells the training hook to write the application checkpoint into it.
-func (s *Supervisor) pause() any {
-	if s.attempt.root != "" {
-		return protocol.Refusal{Reason: "the training hook is already paused"}
+// beginCapture prepares the restore point folder and starts the process snapshot in the background.
+// Must be called with s.mu held.
+func (s *Supervisor) beginCapture(a *attempt) {
+	if s.cfg.Snapshot == nil {
+		reason := s.cfg.NoSnapshot
+		if reason == "" {
+			reason = "this host cannot make a process snapshot"
+		}
+		s.fail(reason)
+		return
 	}
-	root := layout.LocalDir(s.cfg.Store, s.cfg.Workload, s.step)
-	app := filepath.Join(root, "app")
-	if err := prepareFolder(root, app); err != nil {
+	if s.pid == 0 {
+		s.fail("no training process is running")
+		return
+	}
+	if err := s.cfg.Fingerprint.Complete(); err != nil {
+		s.fail(err.Error())
+		return
+	}
+
+	nextSeq := s.sequence + 1
+	attemptID := layout.NewAttempt(time.Now())
+	root := layout.LocalDir(s.cfg.Store, s.cfg.Workload, nextSeq, attemptID)
+	if err := prepareFolder(root); err != nil {
 		s.fail("make the restore point folder: " + err.Error())
-		return protocol.Refusal{Reason: s.err}
+		return
 	}
-	s.attempt.root = root
-	return protocol.BoundaryReply{Pause: true, Dir: app}
+	a.root = root
+	a.sequence = nextSeq
+	a.attemptID = attemptID
+	s.finishing = true
+	s.work.Add(1)
+	go s.dump(a, s.pid)
 }
 
-// prepareFolder makes the folders. It removes a manifest left there by an earlier run, so the
-// folder doesn't look complete before this checkpoint finishes.
-func prepareFolder(root, app string) error {
-	if err := os.MkdirAll(app, 0o755); err != nil {
+// prepareFolder creates the restore point folder and removes any stale manifest from it.
+func prepareFolder(root string) error {
+	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
 	}
 	if err := os.Remove(filepath.Join(root, manifest.FileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -157,89 +177,33 @@ func prepareFolder(root, app string) error {
 	return nil
 }
 
-// appCheckpointWritten runs when the training hook reports the application checkpoint. With a
-// Snapshotter, the restore point waits for the process snapshot, which begins once the training
-// hook pauses. Without one, the restore point is finished now.
-func (s *Supervisor) appCheckpointWritten(files []string, hookError string) {
-	a := s.attempt
-	if s.state != Checkpointing || a.root == "" {
-		return
-	}
-	if hookError != "" {
-		s.fail("the training hook could not write the application checkpoint: " + hookError)
-		return
-	}
-	if s.cfg.Snapshot != nil && s.pid != 0 {
-		a.appFiles = files
-		return
-	}
-	reason := s.cfg.NoSnapshot
-	if reason == "" {
-		reason = "hib makes no process snapshot here"
-	}
-	s.finish(a, files, manifest.Layer{Status: manifest.StatusFailed, Error: &reason, Files: []manifest.File{}})
-}
-
-// trainingHookPaused runs when the training hook closes its connection after app_checkpoint. It
-// starts the process snapshot, which runs without the lock: hib status and the deadline timer
-// need the lock meanwhile.
-func (s *Supervisor) trainingHookPaused() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a := s.attempt
-	if s.state != Checkpointing || a == nil || a.appFiles == nil || s.finishing {
-		return
-	}
-	s.finishing = true
-	s.work.Add(1)
-	go s.dump(a, s.pid)
-}
-
-// dump makes the process snapshot, then finishes the restore point. A failed process snapshot
-// still leaves a restore point: the manifest records why, and a restore uses the application
-// checkpoint.
+// dump captures the process snapshot, verifies and writes the manifest, and publishes to remote if configured.
 func (s *Supervisor) dump(a *attempt, pid int) {
 	defer s.work.Done()
-	files, err := s.cfg.Snapshot.Dump(pid, a.root, dumpDeadline(time.Now(), a.deadline))
-	layer := manifest.Layer{Status: manifest.StatusOK, Files: []manifest.File{}}
+	files, err := s.cfg.Snapshot.Dump(pid, a.root, a.deadline)
+	var m manifest.Manifest
 	if err == nil {
-		layer.Files, err = manifest.Describe(a.root, files)
-	}
-	if err != nil {
-		reason := err.Error()
-		layer = manifest.Layer{Status: manifest.StatusFailed, Error: &reason, Files: []manifest.File{}}
+		m, err = s.writeManifest(a, files)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.finishing = false
 	if s.state != Checkpointing || s.attempt != a {
-		return // the deadline passed during the dump, and the attempt already failed
+		// The deadline passed during the dump, so remove any manifest we may have written.
+		os.Remove(filepath.Join(a.root, manifest.FileName))
+		return
 	}
-	s.finish(a, a.appFiles, layer)
-}
-
-// dumpDeadline gives the process snapshot half the time left before the attempt gives up. The rest
-// is for the manifest and the upload, so a slow dump still leaves a restore point that holds the
-// application checkpoint.
-func dumpDeadline(now, giveUp time.Time) time.Time {
-	return now.Add(giveUp.Sub(now) / 2)
-}
-
-// finish writes the manifest last. With no remote, the restore point is done, and the state moves
-// to Checkpointed. With a remote, the restore point still has to be published, so the state stays
-// Checkpointing while publish runs in the background.
-func (s *Supervisor) finish(a *attempt, appFiles []string, snapshot manifest.Layer) {
-	m, err := s.writeManifest(a.root, appFiles, snapshot)
 	if err != nil {
-		s.fail("write the manifest: " + err.Error())
+		os.Remove(filepath.Join(a.root, manifest.FileName))
+		s.fail("make the process snapshot: " + err.Error())
 		return
 	}
 	if s.cfg.Remote == nil {
 		s.markCheckpointed(a, a.root, m)
 		return
 	}
-	rp := layout.RestorePoint{Bucket: s.cfg.Remote.Bucket, Workload: m.Workload, Step: m.Step, Attempt: layout.NewAttempt(time.Now())}
+	rp := layout.RestorePoint{Bucket: s.cfg.Remote.Bucket, Workload: m.Workload, Sequence: m.Sequence, Attempt: a.attemptID}
 	s.finishing = true
 	s.work.Add(1)
 	go s.publish(a, rp, m)
@@ -247,6 +211,7 @@ func (s *Supervisor) finish(a *attempt, appFiles []string, snapshot manifest.Lay
 
 // markCheckpointed records a finished restore point and answers every hib checkpoint that waits.
 func (s *Supervisor) markCheckpointed(a *attempt, location string, m manifest.Manifest) {
+	s.sequence = m.Sequence
 	s.state = Checkpointed
 	a.resolve(protocol.CheckpointReply{OK: true, Location: location, Manifest: &m})
 }
@@ -264,14 +229,19 @@ func (s *Supervisor) publish(a *attempt, rp layout.RestorePoint, m manifest.Mani
 	defer s.mu.Unlock()
 	s.finishing = false
 	if s.state != Checkpointing || s.attempt != a {
+		if err != nil {
+			os.Remove(filepath.Join(a.root, manifest.FileName))
+		}
 		return // the deadline passed during the upload, and the attempt already failed
 	}
 	switch {
 	case err == nil:
 		s.markCheckpointed(a, rp.S3URL(), m)
 	case ctx.Err() != nil:
+		os.Remove(filepath.Join(a.root, manifest.FileName))
 		s.fail("the deadline arrived before the restore point was uploaded: " + err.Error())
 	default:
+		os.Remove(filepath.Join(a.root, manifest.FileName))
 		s.fail("publish the restore point: " + err.Error())
 	}
 }
@@ -295,38 +265,25 @@ func publishWithRetry(ctx context.Context, st store.Store, root, attempt string)
 	}
 }
 
-func (s *Supervisor) writeManifest(root string, written []string, snapshot manifest.Layer) (manifest.Manifest, error) {
-	if s.host == nil {
-		return manifest.Manifest{}, errors.New("the training hook never sent initialize, so the fingerprint is unknown")
+func (s *Supervisor) writeManifest(a *attempt, snapshotFiles []string) (manifest.Manifest, error) {
+	if len(snapshotFiles) == 0 {
+		return manifest.Manifest{}, errors.New("the process snapshot wrote no files")
 	}
-	paths := make([]string, len(written))
-	for i, path := range written {
-		relative, err := filepath.Rel(root, path)
-		if err != nil || !filepath.IsLocal(relative) {
-			return manifest.Manifest{}, fmt.Errorf("the training hook wrote %s, outside the restore point", path)
-		}
-		paths[i] = relative
-	}
-	files, err := manifest.Describe(root, paths)
+	files, err := manifest.Describe(a.root, snapshotFiles)
 	if err != nil {
 		return manifest.Manifest{}, err
 	}
-
 	m := manifest.Manifest{
 		SchemaVersion: manifest.SchemaVersion,
 		Workload:      s.cfg.Workload,
-		Step:          s.step,
+		Sequence:      a.sequence,
 		CreatedAt:     time.Now().UTC().Truncate(time.Second),
-		Fingerprint:   s.host.fingerprint,
-		Python:        s.host.python,
-		Command:       s.cfg.Command,
-		Layers: manifest.Layers{
-			ProcessSnapshot:       snapshot,
-			ApplicationCheckpoint: manifest.Layer{Status: manifest.StatusOK, Files: files},
-		},
+		Fingerprint:   s.cfg.Fingerprint,
+		Output:        s.cfg.Output,
+		Files:         files,
 	}
-	if snapshot.Status == manifest.StatusOK {
-		m.Output = s.cfg.Output
+	if err := m.Verify(a.root); err != nil {
+		return manifest.Manifest{}, err
 	}
-	return m, manifest.Write(root, m)
+	return m, manifest.Write(a.root, m)
 }

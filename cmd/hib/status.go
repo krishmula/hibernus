@@ -34,7 +34,7 @@ func statusCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "hib status: no Supervisor answers for workload %q: %v\n", name, err)
 		return exitNoSupervisor
 	}
-	fmt.Printf("workload: %s\nstate: %s\nstep: %d\n", name, reply.State, reply.Step)
+	fmt.Printf("workload: %s\nstate: %s\nsequence: %d\n", name, reply.State, reply.Sequence)
 	return exitOK
 }
 

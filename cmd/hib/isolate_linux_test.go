@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
-
-	"github.com/krishmula/hibernus/internal/manifest"
 )
 
 func TestAsRootTheTrainingProcessIsPID1WithItsOwnProc(t *testing.T) {
@@ -23,7 +21,7 @@ func TestAsRootTheTrainingProcessIsPID1WithItsOwnProc(t *testing.T) {
 	// $$ is the shell's PID in the namespace. /proc/1 is whoever this /proc calls PID 1: the shell
 	// with its own /proc, or the host's init with the host's /proc.
 	script := `echo $$; cat /proc/1/comm`
-	child := trainingProcess(manifest.Command{Argv: []string{"sh", "-c", script}, Cwd: "/"}, "/nonexistent.sock", output, true)
+	child := trainingProcess([]string{"sh", "-c", script}, "/", output, true)
 	if err := child.Run(); err != nil {
 		t.Fatal(err)
 	}

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,100 +12,85 @@ import (
 )
 
 var checkpointHost = manifest.Fingerprint{
-	GPU: "NVIDIA A10G", Driver: "550.54.15", CUDA: "12.4", CuDNN: "90100", PyTorch: "2.5.1", Kernel: "6.8.0-1015-aws",
+	GPU: "NVIDIA A10G", Driver: "550.54.15", Kernel: "6.8.0-1015-aws",
 }
 
-// fakePython stands in for the interpreter the manifest records. Run with -m hibernus.fingerprint, it
-// prints here, as the fingerprint module would on this host.
-func fakePython(t *testing.T, here manifest.Fingerprint) string {
+func useFingerprint(t *testing.T, fp manifest.Fingerprint, err error) {
 	t.Helper()
-	data, err := json.Marshal(here)
+	old := collectFingerprint
+	collectFingerprint = func() (manifest.Fingerprint, error) { return fp, err }
+	t.Cleanup(func() { collectFingerprint = old })
+}
+
+// localRestorePoint writes a v3 restore point at sequence 3, recorded on checkpointHost.
+func localRestorePoint(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "process"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "process", "core-1.img"), []byte("snapshot bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "output.log"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, err := manifest.Describe(root, []string{"process/core-1.img", "output.log"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "python")
-	script := fmt.Sprintf("#!/bin/sh\n[ \"$*\" = \"-m hibernus.fingerprint\" ] || exit 9\necho '%s'\n", data)
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// localRestorePoint writes a restore point at step 3, recorded on checkpointHost, whose training
-// process only creates the returned marker file.
-func localRestorePoint(t *testing.T, python string) (root, marker string) {
-	t.Helper()
-	root = t.TempDir()
-	marker = filepath.Join(t.TempDir(), "started")
-	if err := os.MkdirAll(filepath.Join(root, "app"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "app", "step.json"), []byte(`{"step": 3}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	files, err := manifest.Describe(root, []string{"app/step.json"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	failed := "not built yet"
 	m := manifest.Manifest{
 		SchemaVersion: manifest.SchemaVersion,
 		Workload:      "w",
-		Step:          3,
+		Sequence:      3,
 		CreatedAt:     time.Unix(1700000000, 0).UTC(),
 		Fingerprint:   checkpointHost,
-		Python:        python,
-		Command:       manifest.Command{Argv: []string{"touch", marker}, Cwd: root, Env: map[string]string{}},
-		Layers: manifest.Layers{
-			ApplicationCheckpoint: manifest.Layer{Status: manifest.StatusOK, Files: files},
-			ProcessSnapshot:       manifest.Layer{Status: manifest.StatusFailed, Error: &failed, Files: []manifest.File{}},
-		},
+		Output:        filepath.Join(t.TempDir(), "w.log"),
+		Files:         files,
 	}
 	if err := manifest.Write(root, m); err != nil {
 		t.Fatal(err)
 	}
-	return root, marker
+	return root
 }
 
-func restoreOn(t *testing.T, here manifest.Fingerprint) (code int, started bool) {
-	t.Helper()
-	run, err := os.MkdirTemp("", "hib") // short, because a socket path must stay under about 100 bytes
+func TestRestoreRefusesAHostWithAnotherDriver(t *testing.T) {
+	here := checkpointHost
+	here.Driver = "535.183.01"
+	useFingerprint(t, here, nil)
+
+	root := localRestorePoint(t)
+	if code := restoreCommand([]string{"--store", t.TempDir(), root}); code != exitFailed {
+		t.Fatalf("restore on a host with another driver exited %d, want %d", code, exitFailed)
+	}
+}
+
+func TestRestoreRejectsADamagedProcessSnapshot(t *testing.T) {
+	useFingerprint(t, checkpointHost, nil)
+	root := localRestorePoint(t)
+	if err := os.WriteFile(filepath.Join(root, "process", "core-1.img"), []byte("corrupted byte"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(run) })
-	t.Setenv("HIB_RUN_DIR", run)
-
-	root, marker := localRestorePoint(t, fakePython(t, here))
-	code = restoreCommand([]string{"--store", t.TempDir(), root})
-	_, err = os.Stat(marker)
-	return code, err == nil
-}
-
-func TestRestoreRefusesAHostWithAnotherDriverBeforeStartingAnything(t *testing.T) {
-	here := checkpointHost
-	here.Driver = "535.183.01"
-	if code, started := restoreOn(t, here); code != exitFailed || started {
-		t.Fatalf("restore on a host with another driver: exit %d, training process started %v; want exit %d and no start", code, started, exitFailed)
-	}
-}
-
-func TestRestoreStartsTheTrainingProcessOnAMatchingHost(t *testing.T) {
-	if code, started := restoreOn(t, checkpointHost); code != exitOK || !started {
-		t.Fatalf("restore on a matching host: exit %d, training process started %v; want exit 0 and a start", code, started)
+	if err := validateRestorePoint(root, m); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("validateRestorePoint on damaged snapshot = %v, want a checksum error", err)
 	}
 }
 
 func TestTheRefusalNamesEachValueThatDiffers(t *testing.T) {
 	here := checkpointHost
 	here.Driver = "535.183.01"
-	here.PyTorch = "2.4.0"
-	m := manifest.Manifest{Fingerprint: checkpointHost, Python: fakePython(t, here), Command: manifest.Command{Cwd: t.TempDir()}}
-	err := checkFingerprint(context.Background(), m)
+	here.Kernel = "6.5.0-generic"
+	useFingerprint(t, here, nil)
+
+	_, err := checkFingerprint(manifest.Manifest{Fingerprint: checkpointHost})
 	if err == nil {
-		t.Fatal("checkFingerprint accepted a host with another driver and PyTorch")
+		t.Fatal("checkFingerprint accepted a host with another driver and kernel")
 	}
-	for _, want := range []string{"driver: checkpoint host 550.54.15, this host 535.183.01", "pytorch: checkpoint host 2.5.1, this host 2.4.0"} {
+	for _, want := range []string{"driver: checkpoint host 550.54.15, this host 535.183.01", "kernel: checkpoint host 6.8.0-1015-aws, this host 6.5.0-generic"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal %q does not say %q", err, want)
 		}
@@ -117,9 +100,9 @@ func TestTheRefusalNamesEachValueThatDiffers(t *testing.T) {
 	}
 }
 
-func TestAnInterpreterThatCannotCollectTheFingerprintIsRefused(t *testing.T) {
-	m := manifest.Manifest{Fingerprint: checkpointHost, Python: filepath.Join(t.TempDir(), "missing-python"), Command: manifest.Command{Cwd: t.TempDir()}}
-	if err := checkFingerprint(context.Background(), m); err == nil || !strings.Contains(err.Error(), "collect this host's fingerprint") {
-		t.Fatalf("checkFingerprint with a missing interpreter = %v, want a collection error", err)
+func TestFingerprintCollectionErrorIsRefused(t *testing.T) {
+	useFingerprint(t, manifest.Fingerprint{}, errors.New("broken /proc"))
+	if _, err := checkFingerprint(manifest.Manifest{Fingerprint: checkpointHost}); err == nil || !strings.Contains(err.Error(), "collect this host's fingerprint") {
+		t.Fatalf("checkFingerprint with collection error = %v, want a collection error", err)
 	}
 }

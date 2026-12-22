@@ -14,9 +14,6 @@ import (
 	"github.com/krishmula/hibernus/internal/manifest"
 )
 
-// SocketEnv names the environment variable that tells the training hook where the socket is.
-const SocketEnv = "HIB_SOCKET"
-
 // ErrNoSupervisor means that nothing answers on the socket.
 var ErrNoSupervisor = errors.New("no Supervisor answers")
 
@@ -24,65 +21,27 @@ var ErrNoSupervisor = errors.New("no Supervisor answers")
 type Op string
 
 const (
-	OpStatus        Op = "status"
-	OpCheckpoint    Op = "checkpoint"
-	OpInitialize    Op = "initialize"
-	OpBoundary      Op = "boundary"
-	OpAppCheckpoint Op = "app_checkpoint"
-	OpRestored      Op = "restored"
+	OpStatus     Op = "status"
+	OpCheckpoint Op = "checkpoint"
 )
 
 // Request holds the fields for every message sent to the Supervisor. Op selects
 // the operation; each operation uses only the fields shown in these JSON examples:
 //
-//	{"op":"status"}                                  // hib status
+//	{"op":"status"}                                      // hib status
 //	{"op":"checkpoint","deadline":"2026-11-17T18:00:00Z"} // hib checkpoint
-//	{"op":"initialize","fingerprint":{...},"python":"/venv/bin/python"} // training hook asks where to begin
-//	{"op":"boundary","step":12}                      // training hook reports an update boundary
-//	{"op":"app_checkpoint","files":["/path/step.json"]} // training hook reports the files it wrote
-//	{"op":"app_checkpoint","error":"disk full"}      // training hook reports a write failure
-//	{"op":"restored","step":12,"fingerprint":{...},"python":"/venv/bin/python"} // training hook is back from a process snapshot
 //
 // The socket path selects the workload, so requests need no workload name or PID.
 type Request struct {
 	Op       Op        `json:"op"`
-	Step     int       `json:"step,omitempty"`
 	Deadline time.Time `json:"deadline,omitzero"`
-	Files    []string  `json:"files,omitempty"`
-	Error    string    `json:"error,omitempty"`
-
-	// Initialize and restored carry the fingerprint of the host the training process runs on, and
-	// the interpreter that collected it.
-	Fingerprint *manifest.Fingerprint `json:"fingerprint,omitempty"`
-	Python      string                `json:"python,omitempty"`
 }
 
 type StatusReply struct {
 	State    string  `json:"state"`
-	Step     int     `json:"step"`
+	Sequence int     `json:"sequence"`
 	Location *string `json:"location"`
 	Error    *string `json:"error"`
-}
-
-type InitializeReply struct {
-	Resume *Resume `json:"resume"`
-}
-
-type Resume struct {
-	Step  int      `json:"step"`
-	Files []string `json:"files"`
-}
-
-// BoundaryReply tells the training hook whether to pause. With Pause set, Dir is the folder where
-// the hook writes the application checkpoint.
-type BoundaryReply struct {
-	Pause bool   `json:"pause"`
-	Dir   string `json:"dir,omitempty"`
-}
-
-// RestoredReply lets a training process restored from the process snapshot continue training.
-type RestoredReply struct {
-	Continue bool `json:"continue"`
 }
 
 type CheckpointReply struct {

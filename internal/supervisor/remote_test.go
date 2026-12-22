@@ -24,47 +24,37 @@ import (
 
 var bg = context.Background()
 
-func remoteConfig(t *testing.T, mem *store.Memory) Config {
+func remoteConfig(t *testing.T, mem *store.Memory, snap Snapshotter) Config {
 	t.Helper()
-	return Config{
-		Workload: "w",
-		Store:    t.TempDir(),
-		Remote:   &Remote{Store: mem, Bucket: "test-bucket"},
-	}
+	cfg := testConfig(t, snap)
+	cfg.Remote = &Remote{Store: mem, Bucket: "test-bucket"}
+	return cfg
 }
 
 // publishedAt reads the restore point that hib checkpoint printed, and checks that it is
-// workload w at step in test-bucket.
-func publishedAt(t *testing.T, location string, step int) layout.RestorePoint {
+// workload w at sequence in test-bucket.
+func publishedAt(t *testing.T, location string, sequence int) layout.RestorePoint {
 	t.Helper()
 	rp, err := layout.ParseS3URL(location)
 	if err != nil {
 		t.Fatalf("location %q: %v", location, err)
 	}
-	if rp.Bucket != "test-bucket" || rp.Workload != "w" || rp.Step != step {
-		t.Fatalf("location %q, want workload w at step %d in test-bucket", location, step)
+	if rp.Bucket != "test-bucket" || rp.Workload != "w" || rp.Sequence != sequence {
+		t.Fatalf("location %q, want workload w at sequence %d in test-bucket", location, sequence)
 	}
 	return rp
 }
 
-func remoteSupervisor(t *testing.T, mem *store.Memory) (*Supervisor, string) {
+func remoteSupervisor(t *testing.T, mem *store.Memory, snap Snapshotter) (*Supervisor, string) {
 	t.Helper()
-	sup := New(remoteConfig(t, mem), nil)
+	sup := New(remoteConfig(t, mem, snap), false)
+	sup.TrainingProcess(4242)
 	return sup, serve(t, sup)
 }
 
-// checkpointOnce plays a checkpoint up to the point where the hook reports its application
-// checkpoint, and returns where hib checkpoint's answer arrives.
 func checkpointOnce(t *testing.T, path string, deadline time.Duration) <-chan protocol.CheckpointReply {
 	t.Helper()
-	answer := requestCheckpoint(t, path, deadline)
-	waitForState(t, path, "Checkpointing")
-	reply := boundary(t, path, 2)
-	if !reply.Pause {
-		t.Fatalf("boundary in Checkpointing = %+v, want a pause", reply)
-	}
-	writeStepFile(t, path, reply.Dir, 2)
-	return answer
+	return requestCheckpoint(t, path, deadline)
 }
 
 // holdUploads makes every Put wait until release is called. reached gets a value each time a Put starts.
@@ -101,7 +91,7 @@ func fastRetries(t *testing.T) {
 
 func TestACheckpointIsPublishedBeforeItIsDone(t *testing.T) {
 	mem := store.NewMemory()
-	_, path := remoteSupervisor(t, mem)
+	_, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 
 	answer := receive(t, checkpointOnce(t, path, 5*time.Second))
 
@@ -109,21 +99,21 @@ func TestACheckpointIsPublishedBeforeItIsDone(t *testing.T) {
 		t.Fatalf("checkpoint = %+v, want ok", answer)
 	}
 	want := answer.Location
-	key := publishedAt(t, want, 2).Key()
+	key := publishedAt(t, want, 1).Key()
 	puts := mem.Puts()
-	if wantPuts := []string{key + "/app/step.json", key + "/manifest.json"}; !slices.Equal(puts, wantPuts) {
+	if wantPuts := []string{key + "/process/core-1.img", key + "/output.log", key + "/manifest.json"}; !slices.Equal(puts, wantPuts) {
 		t.Fatalf("stored %v, want %v: the files first, the manifest last", puts, wantPuts)
 	}
 	got := status(t, path)
-	if got.State != "Checkpointed" || got.Location == nil || *got.Location != want {
-		t.Fatalf("status = %+v, want Checkpointed at %s", got, want)
+	if got.State != "Checkpointed" || got.Sequence != 1 || got.Location == nil || *got.Location != want {
+		t.Fatalf("status = %+v, want Checkpointed at sequence 1, %s", got, want)
 	}
 }
 
 func TestTheStateStaysCheckpointingWhileTheUploadRuns(t *testing.T) {
 	mem := store.NewMemory()
 	release, reached := holdUploads(t, mem)
-	_, path := remoteSupervisor(t, mem)
+	_, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 
 	answer := checkpointOnce(t, path, 5*time.Second)
 	waitFor(t, reached, "the upload to start")
@@ -154,7 +144,7 @@ func TestATemporaryUploadFailureIsRetried(t *testing.T) {
 		}
 		return nil
 	}
-	_, path := remoteSupervisor(t, mem)
+	_, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 
 	answer := receive(t, checkpointOnce(t, path, 5*time.Second))
 
@@ -164,7 +154,7 @@ func TestATemporaryUploadFailureIsRetried(t *testing.T) {
 	if calls.Load() <= 2 {
 		t.Fatalf("Put was called %d times, want more than the 2 that failed", calls.Load())
 	}
-	if _, err := mem.Stat(bg, publishedAt(t, answer.Location, 2).Key()+"/manifest.json"); err != nil {
+	if _, err := mem.Stat(bg, publishedAt(t, answer.Location, 1).Key()+"/manifest.json"); err != nil {
 		t.Fatalf("no manifest in the store after the retries: %v", err)
 	}
 }
@@ -177,7 +167,7 @@ func TestAPermanentUploadFailureFailsAtOnce(t *testing.T) {
 		calls.Add(1)
 		return &smithy.GenericAPIError{Code: "AccessDenied", Message: "not allowed"}
 	}
-	_, path := remoteSupervisor(t, mem)
+	_, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 	start := time.Now()
 
 	answer := receive(t, checkpointOnce(t, path, 5*time.Second))
@@ -202,7 +192,7 @@ func TestAPermanentUploadFailureFailsAtOnce(t *testing.T) {
 func TestTheDeadlineDuringTheUploadFailsTheCheckpointAndLeavesNoManifest(t *testing.T) {
 	mem := store.NewMemory()
 	release, reached := holdUploads(t, mem)
-	sup, path := remoteSupervisor(t, mem)
+	sup, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 
 	answer := checkpointOnce(t, path, 400*time.Millisecond)
 	waitFor(t, reached, "the upload to start")
@@ -223,10 +213,9 @@ func TestTheDeadlineDuringTheUploadFailsTheCheckpointAndLeavesNoManifest(t *test
 }
 
 func TestTheTrainingProcessEndingDuringTheUploadIsNotAFailure(t *testing.T) {
-	// The restore point is complete on the host before the upload starts, so the upload goes on.
 	mem := store.NewMemory()
 	release, reached := holdUploads(t, mem)
-	sup, path := remoteSupervisor(t, mem)
+	sup, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 	answer := checkpointOnce(t, path, 5*time.Second)
 	waitFor(t, reached, "the upload to start")
 
@@ -241,7 +230,7 @@ func TestTheTrainingProcessEndingDuringTheUploadIsNotAFailure(t *testing.T) {
 func TestSettleWaitsForTheUpload(t *testing.T) {
 	mem := store.NewMemory()
 	release, reached := holdUploads(t, mem)
-	sup, path := remoteSupervisor(t, mem)
+	sup, path := remoteSupervisor(t, mem, newFakeSnapshotter())
 	answer := checkpointOnce(t, path, 5*time.Second)
 	waitFor(t, reached, "the upload to start")
 	settled := make(chan struct{})
@@ -262,9 +251,9 @@ func TestSettleWaitsForTheUpload(t *testing.T) {
 }
 
 func TestWithoutARemoteTheLocalFolderIsTheLocation(t *testing.T) {
-	// The first build's behavior, unchanged.
-	store := t.TempDir()
-	path := serve(t, New(Config{Workload: "w", Store: store}, nil))
+	sup := New(testConfig(t, newFakeSnapshotter()), false)
+	sup.TrainingProcess(4242)
+	path := serve(t, sup)
 
 	answer := receive(t, checkpointOnce(t, path, 5*time.Second))
 
@@ -273,9 +262,50 @@ func TestWithoutARemoteTheLocalFolderIsTheLocation(t *testing.T) {
 	}
 }
 
-func TestACheckpointAtTheStepOfACutOffUploadIsPublished(t *testing.T) {
-	// The first attempt's upload stops before the manifest, and IAM grants no delete, so its
-	// files stay in the store.
+func TestAFailedSecondCheckpointLeavesTheFirstRestorePointUsable(t *testing.T) {
+	mem := store.NewMemory()
+	firstSnap := newFakeSnapshotter()
+	firstSnap.body = "first snapshot"
+	_, firstPath := remoteSupervisor(t, mem, firstSnap)
+	firstReply := receive(t, checkpointOnce(t, firstPath, 5*time.Second))
+	if !firstReply.OK {
+		t.Fatalf("first checkpoint failed: %+v", firstReply)
+	}
+
+	// Second checkpoint (sequence 2) fails partway through upload, leaving files without a manifest.
+	mem.PutHook = func(key string) error {
+		if strings.HasSuffix(key, "manifest.json") {
+			return &smithy.GenericAPIError{Code: "AccessDenied", Message: "cut off"}
+		}
+		return nil
+	}
+	secondCfg := remoteConfig(t, mem, newFakeSnapshotter())
+	secondCfg.Sequence = 1
+	secondSup := New(secondCfg, false)
+	secondSup.TrainingProcess(4242)
+	secondPath := serve(t, secondSup)
+	if reply := receive(t, checkpointOnce(t, secondPath, 5*time.Second)); reply.OK {
+		t.Fatalf("second checkpoint = %+v, want failure before manifest", reply)
+	}
+	mem.PutHook = nil
+
+	latest, err := store.FetchLatest(bg, mem, "w", func(rp layout.RestorePoint) string {
+		return layout.LocalDir(t.TempDir(), rp.Workload, rp.Sequence, rp.Attempt)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.Point.Sequence != 1 {
+		t.Fatalf("FetchLatest picked sequence %d, want sequence 1", latest.Point.Sequence)
+	}
+	data, err := os.ReadFile(filepath.Join(latest.Root, "process", "core-1.img"))
+	if err != nil || string(data) != "first snapshot" {
+		t.Fatalf("restored image = %q, %v; want first snapshot", data, err)
+	}
+}
+
+func TestACheckpointAtTheSequenceOfACutOffUploadIsPublished(t *testing.T) {
+	// The first attempt's upload stops before the manifest, leaving files in the store.
 	mem := store.NewMemory()
 	mem.PutHook = func(key string) error {
 		if strings.HasSuffix(key, "manifest.json") {
@@ -283,32 +313,27 @@ func TestACheckpointAtTheStepOfACutOffUploadIsPublished(t *testing.T) {
 		}
 		return nil
 	}
-	_, first := remoteSupervisor(t, mem)
+	_, first := remoteSupervisor(t, mem, newFakeSnapshotter())
 	if reply := receive(t, checkpointOnce(t, first, 5*time.Second)); reply.OK {
 		t.Fatalf("first checkpoint = %+v, want it to fail before the manifest", reply)
 	}
 	mem.PutHook = nil
 
-	// A restored workload reaches the same step with different training state.
-	_, second := remoteSupervisor(t, mem)
-	answer := requestCheckpoint(t, second, 5*time.Second)
-	waitForState(t, second, "Checkpointing")
-	reply := boundary(t, second, 2)
-	file := filepath.Join(reply.Dir, "step.json")
-	if err := os.WriteFile(file, []byte(`{"step": 2, "restored": true}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tell(t, second, protocol.Request{Op: "app_checkpoint", Files: []string{file}})
-
-	if got := receive(t, answer); !got.OK {
+	// A retry at sequence 1 with different snapshot content succeeds under a fresh attempt suffix.
+	secondSnap := newFakeSnapshotter()
+	secondSnap.body = "retry snapshot"
+	_, second := remoteSupervisor(t, mem, secondSnap)
+	if got := receive(t, checkpointOnce(t, second, 5*time.Second)); !got.OK {
 		t.Fatalf("second checkpoint = %+v, want ok: the cut-off upload must not block it", got)
 	}
-	latest, err := store.FetchLatest(bg, mem, "w", func(step int) string { return filepath.Join(t.TempDir(), "w") })
+	latest, err := store.FetchLatest(bg, mem, "w", func(rp layout.RestorePoint) string {
+		return layout.LocalDir(t.TempDir(), rp.Workload, rp.Sequence, rp.Attempt)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(latest.Root, "app", "step.json"))
-	if err != nil || string(data) != `{"step": 2, "restored": true}` {
+	data, err := os.ReadFile(filepath.Join(latest.Root, "process", "core-1.img"))
+	if err != nil || string(data) != "retry snapshot" {
 		t.Fatalf("the newest restore point holds %q, %v; want the second checkpoint's file", data, err)
 	}
 }

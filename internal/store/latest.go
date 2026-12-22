@@ -27,9 +27,9 @@ type Latest struct {
 	Skipped  []Skip // newer restore points that could not be used, newest first
 }
 
-// List lists a workload's restore point folders, newest first: the highest step first, and within
-// one step the latest attempt first. A folder counts whether or not it holds a manifest: only a
-// download shows whether it is usable. Folders that are not named step-<K>-<attempt> are ignored.
+// List lists a workload's restore point folders, newest first: the highest sequence first, and within
+// one sequence the latest attempt first. A folder counts whether or not it holds a manifest: only a
+// download shows whether it is usable. Folders that are not named ckpt-<N>-<attempt> are ignored.
 // The restore points have no bucket set.
 func List(ctx context.Context, st Store, workload string) ([]layout.RestorePoint, error) {
 	if !layout.ValidWorkload(workload) {
@@ -41,12 +41,12 @@ func List(ctx context.Context, st Store, workload string) ([]layout.RestorePoint
 	}
 	var points []layout.RestorePoint
 	for _, name := range names {
-		if step, attempt, ok := layout.ParseFolder(name); ok {
-			points = append(points, layout.RestorePoint{Workload: workload, Step: step, Attempt: attempt})
+		if seq, attempt, ok := layout.ParseFolder(name); ok {
+			points = append(points, layout.RestorePoint{Workload: workload, Sequence: seq, Attempt: attempt})
 		}
 	}
 	slices.SortFunc(points, func(a, b layout.RestorePoint) int {
-		return cmp.Or(cmp.Compare(b.Step, a.Step), strings.Compare(b.Attempt, a.Attempt))
+		return cmp.Or(cmp.Compare(b.Sequence, a.Sequence), strings.Compare(b.Attempt, a.Attempt))
 	})
 	return points, nil
 }
@@ -72,17 +72,18 @@ func NewestComplete(ctx context.Context, st Store, workload string) (rp layout.R
 
 // FetchLatest downloads the newest restore point of workload that downloads and verifies. It goes
 // down from the newest, and passes over a restore point that is bad as stored, such as one whose
-// upload was cut off. It stops at once on any other error, such as a permission or network error:
-// that says nothing about the restore point, and trying an older one would hide the real problem.
-// rootFor names the local folder for a step. The result lists what was skipped, even on failure.
-func FetchLatest(ctx context.Context, st Store, workload string, rootFor func(step int) string) (Latest, error) {
+// upload was cut off or whose process snapshot is damaged. It stops at once on any other error,
+// such as a permission or network error: that says nothing about the restore point, and trying an
+// older one would hide the real problem. rootFor names the local folder for a restore point.
+// The result lists what was skipped, even on failure.
+func FetchLatest(ctx context.Context, st Store, workload string, rootFor func(rp layout.RestorePoint) string) (Latest, error) {
 	points, err := List(ctx, st, workload)
 	if err != nil {
 		return Latest{}, err
 	}
 	var latest Latest
 	for _, rp := range points {
-		root := rootFor(rp.Step)
+		root := rootFor(rp)
 		m, err := Fetch(ctx, st, rp, root)
 		if err == nil {
 			latest.Point, latest.Root, latest.Manifest = rp, root, m

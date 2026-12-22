@@ -16,41 +16,36 @@ import (
 
 const (
 	FileName      = "manifest.json"
-	SchemaVersion = 2
-	StatusOK      = "ok"
-	StatusFailed  = "failed"
+	SchemaVersion = 3
 )
 
+// Manifest describes one complete restore point holding a verified process snapshot.
 type Manifest struct {
 	SchemaVersion int         `json:"schema_version"`
 	Workload      string      `json:"workload"`
-	Step          int         `json:"step"`
+	Sequence      int         `json:"sequence"`
 	CreatedAt     time.Time   `json:"created_at"`
 	Fingerprint   Fingerprint `json:"fingerprint"`
-	Python        string      `json:"python"` // the interpreter that collects the fingerprint on a restore host
-	Command       Command     `json:"command"`
 	// Output is where the training process wrote its output on the checkpoint host. CRIU reopens
-	// the file by that path, so a restore from the process snapshot puts output.log back there.
-	Output string `json:"output,omitempty"`
-	Layers Layers `json:"layers"`
+	// the file by that path, so a restore puts output.log back there.
+	Output string `json:"output"`
+	Files  []File `json:"files"`
 }
 
-// Fingerprint describes a host and the Python environment of its training process. A restore runs only
-// on a host whose fingerprint equals the checkpoint host's. The training hook's fingerprint module
-// collects it, and writes "none" for a value the host lacks, such as the driver on a host without a GPU.
+// Fingerprint describes the host hardware and kernel where the process snapshot was captured. A
+// restore runs only on a host whose fingerprint matches the checkpoint host's. A value the host
+// lacks is "none", such as the GPU and driver on a CPU-only host.
 type Fingerprint struct {
-	GPU     string `json:"gpu"`
-	Driver  string `json:"driver"`
-	CUDA    string `json:"cuda"`
-	CuDNN   string `json:"cudnn"`
-	PyTorch string `json:"pytorch"`
-	Kernel  string `json:"kernel"`
+	GPU    string `json:"gpu"`
+	Driver string `json:"driver"`
+	Kernel string `json:"kernel"`
 }
 
 func (f Fingerprint) fields() [][2]string {
 	return [][2]string{
-		{"gpu", f.GPU}, {"driver", f.Driver}, {"cuda", f.CUDA},
-		{"cudnn", f.CuDNN}, {"pytorch", f.PyTorch}, {"kernel", f.Kernel},
+		{"gpu", f.GPU},
+		{"driver", f.Driver},
+		{"kernel", f.Kernel},
 	}
 }
 
@@ -81,25 +76,7 @@ func Differences(recorded, here Fingerprint) []string {
 	return diffs
 }
 
-// Command is how to start a fresh training process when a restore falls back to the application checkpoint.
-type Command struct {
-	Argv []string          `json:"argv"`
-	Cwd  string            `json:"cwd"`
-	Env  map[string]string `json:"env"`
-}
-
-type Layers struct {
-	ProcessSnapshot       Layer `json:"process_snapshot"`
-	ApplicationCheckpoint Layer `json:"application_checkpoint"`
-}
-
-type Layer struct {
-	Status string  `json:"status"`
-	Error  *string `json:"error"`
-	Files  []File  `json:"files"`
-}
-
-// File is one file of a layer. Path is relative to the restore point folder.
+// File is one file of the process snapshot. Path is relative to the restore point folder.
 type File struct {
 	Path   string `json:"path"`
 	Size   int64  `json:"size"`
@@ -133,7 +110,8 @@ func Write(root string, m Manifest) error {
 	return os.Rename(temporary, filepath.Join(root, FileName))
 }
 
-// Load reads the manifest in root. It refuses a folder without one, and a manifest from another schema version.
+// Load reads the manifest in root. It refuses a folder without one, a manifest from another schema
+// version, or a manifest with an invalid checkpoint sequence.
 func Load(root string) (Manifest, error) {
 	data, err := os.ReadFile(filepath.Join(root, FileName))
 	if errors.Is(err, os.ErrNotExist) {
@@ -149,12 +127,19 @@ func Load(root string) (Manifest, error) {
 	if m.SchemaVersion != SchemaVersion {
 		return Manifest{}, fmt.Errorf("%s has schema_version %d, and this hib reads only %d", FileName, m.SchemaVersion, SchemaVersion)
 	}
+	if m.Sequence < 1 {
+		return Manifest{}, fmt.Errorf("%s has sequence %d, want 1 or greater", FileName, m.Sequence)
+	}
 	return m, nil
 }
 
-// Verify checks that each file of the layer is inside root and has the size and checksum the manifest records.
-func (l Layer) Verify(root string) error {
-	for _, f := range l.Files {
+// Verify checks that the manifest lists at least one file and that each file is inside root and has
+// the size and checksum the manifest records.
+func (m Manifest) Verify(root string) error {
+	if len(m.Files) == 0 {
+		return errors.New("the manifest lists no process snapshot files")
+	}
+	for _, f := range m.Files {
 		if !filepath.IsLocal(f.Path) {
 			return fmt.Errorf("%s points outside the restore point", f.Path)
 		}

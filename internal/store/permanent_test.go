@@ -41,7 +41,7 @@ func TestPermanent(t *testing.T) {
 
 func TestPublishConflictsAreErrConflict(t *testing.T) {
 	mem := NewMemory()
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/app/app.pt", []byte("someone else's bytes"))
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/output.log", []byte("someone else's bytes"))
 
 	err := Publish(bg, mem, makeRestorePoint(t, "demo", 5), testAttempt)
 

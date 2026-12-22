@@ -3,14 +3,14 @@
 // A Store holds single files by key. The rules that make a restore point safe sit above it, in
 // Publish and Fetch, so they are written once and hold for every Store:
 //
-//   - Publish uploads every file, checks each one in the store, and uploads the manifest last.
-//     A key prefix without a manifest is not a restore point.
+//   - Publish uploads every process snapshot file, checks each one in the store, and uploads the
+//     manifest last. A key prefix without a manifest is not a restore point.
 //   - Stored files never change. Publishing the same restore point again is fine, and publishing
 //     different content under a key that is taken is an error. So each checkpoint attempt
 //     publishes under its own folder, which no other attempt can have filled.
-//   - Fetch downloads the manifest first, checks every file against it, and installs the manifest
-//     last. A folder with a manifest is a verified restore point. A process snapshot that fails
-//     its check is marked failed there, because the application checkpoint can still restore.
+//   - Fetch downloads the manifest first, checks every process snapshot file against it, and
+//     installs the manifest last. A folder with a manifest is a verified restore point. Any
+//     missing or damaged process snapshot file makes the restore point bad.
 package store
 
 import (
@@ -75,7 +75,7 @@ type Object struct {
 	Sha256 string // lowercase hex
 }
 
-// Store keeps files by key. A key uses forward slashes, such as demo/step-1200/app/app.pt.
+// Store keeps files by key. A key uses forward slashes, such as demo/ckpt-1-<attempt>/process/pages-1.img.
 type Store interface {
 	// Put stores the file at src under key. The caller says what the file is, in want, because it
 	// already has the size and checksum from the manifest. Put returns ErrMismatch, and stores
@@ -91,15 +91,15 @@ type Store interface {
 	// Get downloads the file under key to dst, or returns ErrNotFound. A failed Get leaves nothing
 	// at dst: a partial download never appears there.
 	Get(ctx context.Context, key, dst string) error
-	// Folders lists the names of the folders directly under prefix, such as step-1200 under a
+	// Folders lists the names of the folders directly under prefix, such as ckpt-1-<attempt> under a
 	// workload. A prefix with nothing under it has none, and that is not an error.
 	Folders(ctx context.Context, prefix string) ([]string, error)
 }
 
-// Publish stores the restore point in root, which must hold a manifest, under the manifest's own
-// workload and step and the given attempt. It checks every file in the store against the
-// manifest, and stores the manifest last. It is safe to call again with the same attempt after a
-// failure or a success.
+// Publish stores the restore point in root, which must hold a verified manifest, under the
+// manifest's own workload and sequence and the given attempt. It checks every file in the store
+// against the manifest, and stores the manifest last. It is safe to call again with the same
+// attempt after a failure or a success.
 func Publish(ctx context.Context, st Store, root, attempt string) error {
 	m, err := manifest.Load(root)
 	if err != nil {
@@ -108,9 +108,12 @@ func Publish(ctx context.Context, st Store, root, attempt string) error {
 	if !layout.ValidWorkload(m.Workload) {
 		return fmt.Errorf("the manifest names workload %q, which is not a valid name", m.Workload)
 	}
-	prefix := layout.RestorePoint{Workload: m.Workload, Step: m.Step, Attempt: attempt}.Key()
+	if len(m.Files) == 0 {
+		return errors.New("the manifest lists no process snapshot files")
+	}
+	prefix := layout.RestorePoint{Workload: m.Workload, Sequence: m.Sequence, Attempt: attempt}.Key()
 
-	for _, f := range layerFiles(m) {
+	for _, f := range m.Files {
 		if !filepath.IsLocal(f.Path) {
 			return fmt.Errorf("%s points outside the restore point", f.Path)
 		}
@@ -151,15 +154,14 @@ func putVerified(ctx context.Context, st Store, key, src string, want Object) er
 }
 
 // Fetch downloads the restore point rp into root and returns its manifest. It downloads the
-// manifest first, refuses a location that has none, checks every file against it, and moves the
-// manifest into root last, so root holds a manifest only when its files are verified. A process
-// snapshot that does not verify is recorded as failed in that local manifest, and the restore
-// point is still good. A manifest or application checkpoint that does not verify makes it bad.
+// manifest first, refuses a location that has none, checks every process snapshot file against it,
+// and moves the manifest into root last, so root holds a manifest only when its files are verified.
+// Any missing or damaged process snapshot file makes the restore point bad.
 func Fetch(ctx context.Context, st Store, rp layout.RestorePoint, root string) (manifest.Manifest, error) {
 	if !layout.ValidWorkload(rp.Workload) {
 		return manifest.Manifest{}, fmt.Errorf("%q is not a valid workload name", rp.Workload)
 	}
-	workload, step, prefix := rp.Workload, rp.Step, rp.Key()
+	workload, seq, prefix := rp.Workload, rp.Sequence, rp.Key()
 
 	// A manifest left in root by an earlier attempt must not make this folder look complete.
 	if err := os.Remove(filepath.Join(root, manifest.FileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -184,68 +186,38 @@ func Fetch(ctx context.Context, st Store, rp layout.RestorePoint, root string) (
 	if err != nil {
 		return manifest.Manifest{}, fmt.Errorf("%w: %v", ErrBadRestorePoint, err)
 	}
-	if m.Workload != workload || m.Step != step {
-		return manifest.Manifest{}, fmt.Errorf("%w: %s holds the manifest of workload %q step %d", ErrBadRestorePoint, prefix, m.Workload, m.Step)
+	if m.Workload != workload || m.Sequence != seq {
+		return manifest.Manifest{}, fmt.Errorf("%w: %s holds the manifest of workload %q sequence %d", ErrBadRestorePoint, prefix, m.Workload, m.Sequence)
+	}
+	if len(m.Files) == 0 {
+		return manifest.Manifest{}, fmt.Errorf("%w: %s lists no process snapshot files", ErrBadRestorePoint, prefix)
 	}
 
-	problem, err := fetchLayer(ctx, st, prefix, root, m.Layers.ApplicationCheckpoint)
-	if err != nil {
-		return manifest.Manifest{}, err
-	}
-	if problem != "" {
-		return manifest.Manifest{}, fmt.Errorf("%w: %s", ErrBadRestorePoint, problem)
-	}
-	// A bad process snapshot leaves the application checkpoint to restore from (N3), so it does not
-	// make the restore point bad. The local manifest records it as failed.
-	problem, err = fetchLayer(ctx, st, prefix, root, m.Layers.ProcessSnapshot)
-	if err != nil {
-		return manifest.Manifest{}, err
-	}
-	if problem != "" {
-		m.Layers.ProcessSnapshot = manifest.Layer{Status: manifest.StatusFailed, Error: &problem, Files: []manifest.File{}}
-		if err := manifest.Write(staging, m); err != nil {
-			return manifest.Manifest{}, err
+	for _, f := range m.Files {
+		if !filepath.IsLocal(f.Path) {
+			return manifest.Manifest{}, fmt.Errorf("%w: %s points outside the restore point", ErrBadRestorePoint, f.Path)
+		}
+		if err := st.Get(ctx, path.Join(prefix, filepath.ToSlash(f.Path)), filepath.Join(root, f.Path)); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return manifest.Manifest{}, fmt.Errorf("%w: %s is listed in the manifest but is not in the store", ErrBadRestorePoint, f.Path)
+			}
+			return manifest.Manifest{}, fmt.Errorf("download %s: %w", f.Path, err)
 		}
 	}
+	if err := m.Verify(root); err != nil {
+		return manifest.Manifest{}, fmt.Errorf("%w: %v", ErrBadRestorePoint, err)
+	}
+
 	if err := os.Rename(filepath.Join(staging, manifest.FileName), filepath.Join(root, manifest.FileName)); err != nil {
 		return manifest.Manifest{}, err
 	}
 	return m, nil
 }
 
-// fetchLayer downloads the files of one layer into root and checks them against the manifest. A
-// problem with the layer as stored, such as a missing or corrupt file, comes back as problem. A
-// problem reaching the store comes back as err, and says nothing about the layer.
-func fetchLayer(ctx context.Context, st Store, prefix, root string, layer manifest.Layer) (problem string, err error) {
-	for _, f := range layer.Files {
-		if !filepath.IsLocal(f.Path) {
-			return f.Path + " points outside the restore point", nil
-		}
-		if err := st.Get(ctx, path.Join(prefix, filepath.ToSlash(f.Path)), filepath.Join(root, f.Path)); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return f.Path + " is listed in the manifest but is not in the store", nil
-			}
-			return "", fmt.Errorf("download %s: %w", f.Path, err)
-		}
-	}
-	if err := layer.Verify(root); err != nil {
-		return err.Error(), nil
-	}
-	return "", nil
-}
-
 // sameBytes reports whether data is the file that want describes.
 func sameBytes(data []byte, want Object) bool {
 	sum := sha256.Sum256(data)
 	return int64(len(data)) == want.Size && hex.EncodeToString(sum[:]) == want.Sha256
-}
-
-// layerFiles lists the files of both layers. A failed layer has none.
-func layerFiles(m manifest.Manifest) []manifest.File {
-	var files []manifest.File
-	files = append(files, m.Layers.ApplicationCheckpoint.Files...)
-	files = append(files, m.Layers.ProcessSnapshot.Files...)
-	return files
 }
 
 // copyAtomic writes r to dst through a temporary file in the same folder, so dst appears whole or
