@@ -61,7 +61,7 @@ hib restore s3://<bucket>/demo/step-<K>-<attempt>/
 
 Restore downloads and verifies the restore point into the store folder first. A restored workload publishes later checkpoints to the same bucket. `hib run` refuses a workload name that already has restore points in the bucket.
 
-The restore host must also have the recorded working directory, the training command, and its dependencies. [deploy/terraform](deploy/terraform) creates a bucket and IAM policy.
+The restore host must also have the recorded working directory, the training command, and its dependencies.
 
 ### Turn on the process snapshot
 
@@ -71,12 +71,20 @@ CRIU restores a process only when every library it loaded is byte-identical on t
 
 v1 supports only DataLoader `num_workers = 0`, so the process snapshot holds a single process.
 
-### Example disruption handler and launcher
+### Minimum S3 permissions
 
-[examples/demo](examples/demo) has the two pieces outside Hibernus, for a demo across two hosts:
+For a bucket using S3-managed encryption, grant the workload's credentials these
+[Amazon S3 permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html).
 
-- `disruption-handler.sh <workload>` runs on the checkpoint host. It polls for the AWS spot notice, or reads one from `NOTICE_FILE`, and runs `hib checkpoint` with the notice's deadline.
-- `launcher.sh s3://<bucket>/<workload>/` runs on the restore host. It waits for a complete restore point in S3, then runs `hib restore`.
+| Resource | Actions | Used for |
+| --- | --- | --- |
+| `arn:aws:s3:::<bucket>` | `s3:ListBucket` | Find complete restore points and check for an existing workload |
+| `arn:aws:s3:::<bucket>/<workload>/*` | `s3:GetObject` | Verify uploads and download restore points |
+| Same workload objects | `s3:PutObject`, `s3:AbortMultipartUpload` | Publish restore points and cancel failed multipart uploads |
+
+A restore host needs write access if it will checkpoint again. Hibernus does
+not need permission to delete objects or manage the bucket. If the bucket uses
+a customer-managed KMS key, check its key policy and KMS permissions separately.
 
 ## Connect a training loop
 
