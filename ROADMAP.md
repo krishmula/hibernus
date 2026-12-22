@@ -24,7 +24,7 @@ Keep this independent of step 1. It can proceed alongside it if someone else own
 - **hibernus** owns capture, restore, compatibility checks, storage implementations, verification, generic installation requirements, minimal examples, and repeatable correctness tests.
 - **hibernus-infra** owns team accounts, host provisioning, Terraform, IAM and lifecycle configuration, cloud-specific disruption handlers and launchers, and the team's demo and benchmark orchestration.
 
-Reconcile the two local `move-team-terraform` branches against current main. Check both files under `deploy/aws` and the AWS-specific demo scripts separately. The existing removal branch covers only `deploy/terraform`. Preserve work on the demo branch. Verify the destination and all references before retiring copies. Document minimum S3 permissions in Hibernus.
+Keep the [minimum S3 permissions](README.md#minimum-s3-permissions) with the storage implementation. Verify the two-host demo against a pinned Hibernus commit whenever the CLI or example workload changes.
 
 **Done when** a clean Hibernus checkout can build and run local tests without team infrastructure, and the infrastructure repo can reproduce the two-host test against a specified Hibernus revision.
 
