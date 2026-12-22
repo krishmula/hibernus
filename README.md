@@ -60,16 +60,26 @@ Restore downloads and verifies the restore point into the store folder first. A 
 
 ### Host requirements
 
+The restore host must also have the same working directory, training files, and shared libraries at the same paths.
+
 Process snapshots need a Linux host, `hib` running as root with `CAP_SYS_ADMIN`, CRIU 4.0 or later, and `cuda-checkpoint` on `PATH` for GPU workloads. [scripts/install-host.sh](scripts/install-host.sh) installs both on Ubuntu and stops automatic package upgrades.
 
 CRIU restores a process only when every library it loaded is byte-identical on the restore host. Launch every host of a workload from one image, run the install script on each, and compare the `packages` line it prints.
 
-### Example disruption handler and launcher
+### Minimum S3 permissions
 
-[examples/demo](examples/demo) has the two pieces outside Hibernus, for a demo across two hosts:
+For a bucket using S3-managed encryption, grant the workload's credentials these
+[Amazon S3 permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html).
 
-- `disruption-handler.sh <workload>` runs on the checkpoint host. It polls for the AWS spot notice, or reads one from `NOTICE_FILE`, and runs `hib checkpoint` with the notice's deadline.
-- `launcher.sh s3://<bucket>/<workload>/` runs on the restore host. It waits for a complete restore point in S3, then runs `hib restore`.
+| Resource | Actions | Used for |
+| --- | --- | --- |
+| `arn:aws:s3:::<bucket>` | `s3:ListBucket` | Find complete restore points and check for an existing workload |
+| `arn:aws:s3:::<bucket>/<workload>/*` | `s3:GetObject` | Verify uploads and download restore points |
+| Same workload objects | `s3:PutObject`, `s3:AbortMultipartUpload` | Publish restore points and cancel failed multipart uploads |
+
+A restore host needs write access if it will checkpoint again. Hibernus does
+not need permission to delete objects or manage the bucket. If the bucket uses
+a customer-managed KMS key, check its key policy and KMS permissions separately.
 
 ## Further reading
 
