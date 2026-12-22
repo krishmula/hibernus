@@ -55,7 +55,7 @@ func refuseTakenWorkload(ctx context.Context, remote *supervisor.Remote, workloa
 }
 
 // locateRestorePoint returns the local folder that holds the restore point named by arg. A folder
-// is used as it is. An s3://<bucket>/<workload>/step-<K>-<attempt>/ location is downloaded and verified into
+// is used as it is. An s3://<bucket>/<workload>/ckpt-<N>-<attempt>/ location is downloaded and verified into
 // the store folder. An s3://<bucket>/<workload>/ location means the newest restore point of that
 // workload: the newest one that downloads and verifies, passing over any that is incomplete or
 // corrupt. For both, the remote it came from is returned too, so a restored workload that is
@@ -70,7 +70,7 @@ func locateRestorePoint(ctx context.Context, arg, storeDir string) (string, *sup
 		if err != nil {
 			return "", nil, err
 		}
-		root := layout.LocalDir(storeDir, rp.Workload, rp.Step)
+		root := layout.LocalDir(storeDir, rp.Workload, rp.Sequence, rp.Attempt)
 		if _, err := store.Fetch(ctx, remote.Store, rp, root); err != nil {
 			return "", nil, fmt.Errorf("download %s: %w", arg, err)
 		}
@@ -85,8 +85,8 @@ func locateRestorePoint(ctx context.Context, arg, storeDir string) (string, *sup
 	if err != nil {
 		return "", nil, err
 	}
-	latest, err := store.FetchLatest(ctx, remote.Store, workload, func(step int) string {
-		return layout.LocalDir(storeDir, workload, step)
+	latest, err := store.FetchLatest(ctx, remote.Store, workload, func(rp layout.RestorePoint) string {
+		return layout.LocalDir(storeDir, workload, rp.Sequence, rp.Attempt)
 	})
 	for _, skip := range latest.Skipped {
 		fmt.Fprintf(os.Stderr, "hib restore: passed over %s: %v\n", skip.Point.Key(), skip.Reason)

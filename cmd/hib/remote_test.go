@@ -18,9 +18,9 @@ var bg = context.Background()
 // testAttempt is the checkpoint attempt that publishedRestorePoint publishes under.
 const testAttempt = "20261119T000000Z-0000abcd"
 
-// s3URL is where publishedRestorePoint put workload's restore point at step in test-bucket.
-func s3URL(workload string, step int) string {
-	return layout.RestorePoint{Bucket: "test-bucket", Workload: workload, Step: step, Attempt: testAttempt}.S3URL()
+// s3URL is where publishedRestorePoint put workload's restore point at sequence in test-bucket.
+func s3URL(workload string, sequence int) string {
+	return layout.RestorePoint{Bucket: "test-bucket", Workload: workload, Sequence: sequence, Attempt: testAttempt}.S3URL()
 }
 
 // useMemoryBucket makes hib open an in-memory store, in place of S3, and records the bucket it was asked for.
@@ -37,30 +37,30 @@ func useMemoryBucket(t *testing.T, mem *store.Memory) *string {
 }
 
 // publishedRestorePoint publishes a small restore point to mem, as hib checkpoint would.
-func publishedRestorePoint(t *testing.T, mem *store.Memory, workload string, step int) {
+func publishedRestorePoint(t *testing.T, mem *store.Memory, workload string, sequence int) {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "app"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "process"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "app", "app.pt"), []byte("weights"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "process", "core-1.img"), []byte("snapshot"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	files, err := manifest.Describe(root, []string{"app/app.pt"})
+	if err := os.WriteFile(filepath.Join(root, "output.log"), []byte("out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, err := manifest.Describe(root, []string{"process/core-1.img", "output.log"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed := "not built yet"
 	m := manifest.Manifest{
 		SchemaVersion: manifest.SchemaVersion,
 		Workload:      workload,
-		Step:          step,
+		Sequence:      sequence,
 		CreatedAt:     time.Unix(1700000000, 0).UTC(),
-		Command:       manifest.Command{Argv: []string{"python", "train.py"}, Cwd: "/work", Env: map[string]string{}},
-		Layers: manifest.Layers{
-			ApplicationCheckpoint: manifest.Layer{Status: manifest.StatusOK, Files: files},
-			ProcessSnapshot:       manifest.Layer{Status: manifest.StatusFailed, Error: &failed, Files: []manifest.File{}},
-		},
+		Fingerprint:   checkpointHost,
+		Output:        "/tmp/hib-0/" + workload + ".log",
+		Files:         files,
 	}
 	if err := manifest.Write(root, m); err != nil {
 		t.Fatal(err)
@@ -128,17 +128,17 @@ func TestAnS3LocationIsDownloadedIntoTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := layout.LocalDir(storeDir, "demo", 5); root != want {
+	if want := layout.LocalDir(storeDir, "demo", 5, testAttempt); root != want {
 		t.Fatalf("root = %q, want %q", root, want)
 	}
 	if *asked != "test-bucket" {
 		t.Fatalf("opened bucket %q, want test-bucket", *asked)
 	}
 	m, err := manifest.Load(root)
-	if err != nil || m.Step != 5 {
+	if err != nil || m.Sequence != 5 {
 		t.Fatalf("the downloaded manifest: %+v, %v", m, err)
 	}
-	if err := m.Layers.ApplicationCheckpoint.Verify(root); err != nil {
+	if err := m.Verify(root); err != nil {
 		t.Fatalf("the downloaded files do not verify: %v", err)
 	}
 	// The restored workload can be checkpointed again, into the same bucket.
@@ -156,7 +156,7 @@ func TestAnS3LocationWithNoRestorePointIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not a complete restore point") {
 		t.Fatalf("error = %v, want one that says it is not a complete restore point", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(layout.LocalDir(storeDir, "demo", 5), manifest.FileName)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(layout.LocalDir(storeDir, "demo", 5, testAttempt), manifest.FileName)); !os.IsNotExist(statErr) {
 		t.Fatal("a manifest was left in the store after a failed download")
 	}
 }
@@ -174,13 +174,13 @@ func TestAWorkloadLocationRestoresTheNewestRestorePoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := layout.LocalDir(storeDir, "demo", 12); root != want {
-		t.Fatalf("root = %q, want %q: step 12 is the newest, though step 9 sorts after it as text", root, want)
+	if want := layout.LocalDir(storeDir, "demo", 12, testAttempt); root != want {
+		t.Fatalf("root = %q, want %q: sequence 12 is the newest, though sequence 9 sorts after it as text", root, want)
 	}
 	if *asked != "test-bucket" {
 		t.Fatalf("opened bucket %q, want test-bucket", *asked)
 	}
-	if m, err := manifest.Load(root); err != nil || m.Step != 12 {
+	if m, err := manifest.Load(root); err != nil || m.Sequence != 12 {
 		t.Fatalf("the downloaded manifest: %+v, %v", m, err)
 	}
 	if remote == nil {
@@ -191,8 +191,8 @@ func TestAWorkloadLocationRestoresTheNewestRestorePoint(t *testing.T) {
 func TestAWorkloadLocationSkipsANewestRestorePointThatIsIncomplete(t *testing.T) {
 	mem := store.NewMemory()
 	publishedRestorePoint(t, mem, "demo", 3)
-	// An upload that was cut off at step 8: a file, but no manifest.
-	mem.Set("demo/step-8-20261119T090000Z-0000abcd/app/app.pt", []byte("half"))
+	// An upload that was cut off at sequence 8: a file, but no manifest.
+	mem.Set("demo/ckpt-8-20261119T090000Z-0000abcd/process/core-1.img", []byte("half"))
 	useMemoryBucket(t, mem)
 	storeDir := t.TempDir()
 
@@ -201,8 +201,8 @@ func TestAWorkloadLocationSkipsANewestRestorePointThatIsIncomplete(t *testing.T)
 		t.Fatal(err)
 	}
 
-	if want := layout.LocalDir(storeDir, "demo", 3); root != want {
-		t.Fatalf("root = %q, want %q: step 8 has no manifest", root, want)
+	if want := layout.LocalDir(storeDir, "demo", 3, testAttempt); root != want {
+		t.Fatalf("root = %q, want %q: sequence 8 has no manifest", root, want)
 	}
 }
 
@@ -219,7 +219,7 @@ func TestAWorkloadLocationWithNoRestorePointIsRefused(t *testing.T) {
 func TestAMalformedS3LocationIsRefusedBeforeAnythingIsOpened(t *testing.T) {
 	asked := useMemoryBucket(t, store.NewMemory())
 
-	for _, location := range []string{"s3://test-bucket", "s3://test-bucket/demo/step-5/", "s3://test-bucket/demo/step-007-" + testAttempt + "/", "s3://Bad_Bucket/demo/step-5-" + testAttempt + "/", "s3://Bad_Bucket/demo/", s3URL("demo", 5) + "app/app.pt"} {
+	for _, location := range []string{"s3://test-bucket", "s3://test-bucket/demo/ckpt-5/", "s3://test-bucket/demo/ckpt-007-" + testAttempt + "/", "s3://Bad_Bucket/demo/ckpt-5-" + testAttempt + "/", "s3://Bad_Bucket/demo/", s3URL("demo", 5) + "process/core-1.img"} {
 		if _, _, err := locateRestorePoint(bg, location, t.TempDir()); err == nil {
 			t.Errorf("locateRestorePoint(%q) succeeded, want an error", location)
 		}
@@ -266,7 +266,7 @@ func TestRunRefusesAWorkloadThatAlreadyHasARestorePoint(t *testing.T) {
 func TestRunStartsAWorkloadWhoseOnlyUploadWasCutOff(t *testing.T) {
 	mem := store.NewMemory()
 	publishedRestorePoint(t, mem, "other", 5)
-	mem.Set("demo/step-8-20261119T090000Z-0000abcd/app/app.pt", []byte("half"))
+	mem.Set("demo/ckpt-8-20261119T090000Z-0000abcd/process/core-1.img", []byte("half"))
 	useMemoryBucket(t, mem)
 
 	code, ran := runWithRemote(t, "demo")

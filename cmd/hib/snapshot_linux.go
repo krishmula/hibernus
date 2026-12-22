@@ -21,9 +21,9 @@ import (
 // prSetChildSubreaper is PR_SET_CHILD_SUBREAPER from linux/prctl.h.
 const prSetChildSubreaper = 36
 
-// processSnapshotter returns CRIU when this host can make a process snapshot. Otherwise it says
-// why not, and hib warns that restore points hold only the application checkpoint. On a host with
-// an NVIDIA GPU, it also warns when a training process that uses the GPU can't go into the snapshot.
+// processSnapshotter returns CRIU when this host can make a process snapshot. Otherwise it warns
+// why checkpoints will fail. On a host with an NVIDIA GPU, it also warns when a training process
+// that uses the GPU can't go into the snapshot.
 // output is the training process's output file, in the run directory, and store holds restore points.
 func processSnapshotter(output, store string) (supervisor.Snapshotter, string) {
 	version, err := criuVersion()
@@ -37,13 +37,13 @@ func processSnapshotter(output, store string) (supervisor.Snapshotter, string) {
 		err = onRootFilesystem(filepath.Dir(output), store)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hib: no process snapshot, so restore points hold only the application checkpoint: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hib: process snapshot unavailable; checkpoints will fail: %v\n", err)
 		return nil, err.Error()
 	}
 	_, lookErr := exec.LookPath("cuda-checkpoint")
 	gpu := version.gpuProblem(hostHasGPU(), lookErr == nil)
 	if gpu != "" {
-		fmt.Fprintf(os.Stderr, "hib: a training process that uses the GPU gets no process snapshot: %s\n", gpu)
+		fmt.Fprintf(os.Stderr, "hib: a training process that uses the GPU cannot be checkpointed: %s\n", gpu)
 	}
 	return criu{output: output, gpuProblem: gpu}, ""
 }
@@ -87,9 +87,7 @@ func canCreateNamespaces() error {
 
 // onRootFilesystem requires each folder to sit on the filesystem mounted at /. The training process
 // keeps other mounts, such as /run and /dev/shm, but a restore gives it CRIU's own copies of them,
-// not the restore host's. A restored training hook would then miss the new Supervisor's socket in
-// the run directory, and write later application checkpoints where hib doesn't look. A folder that
-// doesn't exist yet counts as the nearest folder above it that does.
+// not the restore host's. A folder that doesn't exist yet counts as the nearest folder above it that does.
 func onRootFilesystem(dirs ...string) error {
 	root, err := deviceOf("/")
 	if err != nil {
@@ -139,12 +137,9 @@ type criu struct {
 }
 
 // Dump dumps the training process. CRIU freezes it for the dump and ends it afterwards. hib sends
-// no SIGSTOP first: CRIU's CUDA plugin has to talk to the running process to pause CUDA, and the
-// training hook wakes on SIGCONT whether or not the process was stopped.
+// no SIGSTOP first: CRIU's CUDA plugin has to talk to the running process to pause CUDA.
 func (c criu) Dump(pid int, root string, deadline time.Time) ([]string, error) {
 	if c.gpuProblem != "" && gpuOpen(pid) {
-		// criu dump would fail or hang on the GPU, so don't try. The training process keeps
-		// waiting in the training hook, and the restore point holds the application checkpoint.
 		return nil, fmt.Errorf("the training process uses the GPU, and %s", c.gpuProblem)
 	}
 	images := filepath.Join(root, imagesDir)
@@ -197,8 +192,8 @@ func gpuOpen(pid int) bool {
 	return false
 }
 
-// restoreProcess brings the training process back from the images in root, waiting for SIGCONT. hib
-// becomes a subreaper first, so that when criu exits, the kernel hands the restored process to hib.
+// restoreProcess brings the training process back from the images in root. hib becomes a subreaper
+// first, so that when criu exits, the kernel hands the restored process to hib.
 func restoreProcess(root string) (*os.Process, error) {
 	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); errno != 0 {
 		return nil, fmt.Errorf("become a subreaper: %v", errno)
@@ -255,14 +250,6 @@ func restoreInRoot(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "hib: start %s: %v\n", args[1], err)
 	return exitFailed
-}
-
-// wake sends SIGCONT, which ends the training hook's wait.
-func wake(process *os.Process) error {
-	if err := process.Signal(syscall.SIGCONT); err != nil {
-		return fmt.Errorf("wake the restored training process: %w", err)
-	}
-	return nil
 }
 
 // criuReason quotes CRIU's error lines from its log, or its output when the log has none.

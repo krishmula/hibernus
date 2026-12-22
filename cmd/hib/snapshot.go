@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/krishmula/hibernus/internal/manifest"
-	"github.com/krishmula/hibernus/internal/protocol"
 	"github.com/krishmula/hibernus/internal/supervisor"
 )
 
@@ -20,42 +19,26 @@ const (
 	outputCopy = "output.log" // the training process's output file, as it was at the dump
 )
 
-// restoredTimeout is how long a restored training process gets to send restored. After that, hib
-// kills it and uses the application checkpoint. That is safe, because the training hook doesn't
-// train until the Supervisor answers restored.
-const restoredTimeout = 30 * time.Second
+// restoreHealthWait is how long hib restore watches a newly restored process to catch an immediate
+// post-restore crash (such as a bad rseq or CUDA state) before marking the restore successful.
+var restoreHealthWait = 200 * time.Millisecond
 
-// superviseSnapshot restores the workload from the process snapshot and supervises it until it
-// exits. It returns an error only when training never continued, and then nothing of the attempt
-// is left running, so hib restore can use the application checkpoint instead.
-func superviseSnapshot(cfg supervisor.Config, resume *protocol.Resume, root string, m manifest.Manifest) (int, error) {
-	layer := m.Layers.ProcessSnapshot
-	if layer.Status != manifest.StatusOK {
-		reason := "no reason recorded"
-		if layer.Error != nil {
-			reason = *layer.Error
-		}
-		return 0, fmt.Errorf("the restore point has no process snapshot: %s", reason)
-	}
+// superviseSnapshot restores the workload from the process snapshot and supervises it until it exits.
+func superviseSnapshot(cfg supervisor.Config, root string, m manifest.Manifest) (int, error) {
 	if cfg.Snapshot == nil {
 		return 0, fmt.Errorf("this host can't restore a process snapshot: %s", cfg.NoSnapshot)
-	}
-	if err := layer.Verify(root); err != nil {
-		return 0, fmt.Errorf("the process snapshot: %w", err)
-	}
-	if m.Output == "" {
-		return 0, errors.New("the manifest records no output file for the process snapshot")
 	}
 
 	// The session comes first: it refuses when another Supervisor already runs this workload, before
 	// anything here touches that workload's output file.
-	se, err := openSession(cfg, resume)
+	se, err := openSession(cfg, true)
 	if err != nil {
 		return 0, err
 	}
 	// CRIU reopens the output file by its path and offset, so it must be back at that path first.
 	output, err := restoreOutput(root, m.Output)
 	if err != nil {
+		se.sup.RestoreFailed(err.Error())
 		se.close()
 		return 0, err
 	}
@@ -63,69 +46,53 @@ func superviseSnapshot(cfg supervisor.Config, resume *protocol.Resume, root stri
 
 	process, err := restoreProcess(root)
 	if err != nil {
+		se.sup.RestoreFailed(err.Error())
 		se.close()
 		return 0, err
 	}
 	exited := waitFor(process)
-	abort := func() {
+	abort := func(reason string) {
 		process.Kill()
 		<-exited
+		se.sup.RestoreFailed(reason)
 		se.close()
 	}
-	// Ctrl+C or SIGTERM during the restore ends hib restore. It must not fall back and start training.
+
+	// Watch briefly for an immediate post-restore crash or signal.
 	select {
 	case sig := <-se.signals:
-		abort()
+		abort(fmt.Sprintf("%v during restore", sig))
 		return canceled(sig)
-	default:
-	}
-	if err := wake(process); err != nil {
-		abort()
-		return 0, err
-	}
-	select {
-	case <-se.sup.Restored():
 	case code := <-exited:
-		if !closed(se.sup.Restored()) {
+		if code != 0 {
+			reason := fmt.Sprintf("the restored training process exited immediately with code %d", code)
+			se.sup.RestoreFailed(reason)
 			se.close()
-			return 0, fmt.Errorf("the restored training process exited with code %d before it sent restored", code)
+			return 0, errors.New(reason)
 		}
-		// It sent restored and then finished, before this select saw restored. Training is done,
-		// so it must not run again from the application checkpoint.
-		exited = exitCodeOf(code)
-	case sig := <-se.signals:
-		abort()
-		return canceled(sig)
-	case <-time.After(restoredTimeout):
-		if !closed(se.sup.Restored()) {
-			abort()
-			return 0, fmt.Errorf("the restored training process sent no restored within %s", restoredTimeout)
-		}
+		// The restored process ran and exited cleanly with 0 before the health window ended.
+		se.sup.RestoreSucceeded(process.Pid)
+		fmt.Fprintf(os.Stderr, "hib restore: restored the process snapshot (sequence %d)\n", m.Sequence)
+		return se.run(process, exitCodeOf(0), output), nil
+	case <-time.After(restoreHealthWait):
 	}
-	fmt.Fprintf(os.Stderr, "hib restore: restored the process snapshot at step %d\n", m.Step)
+
+	se.sup.RestoreSucceeded(process.Pid)
+	fmt.Fprintf(os.Stderr, "hib restore: restored the process snapshot (sequence %d)\n", m.Sequence)
 	return se.run(process, exited, output), nil
 }
 
-// errCanceled means a signal ended hib restore, so it must not fall back to the application checkpoint.
+// errCanceled means a signal ended hib restore.
 var errCanceled = errors.New("canceled")
 
 // canceled returns the shell's exit code for sig, such as 130 for SIGINT.
 func canceled(sig os.Signal) (int, error) {
-	fmt.Fprintf(os.Stderr, "hib restore: %v during the restore, so hib stops without training\n", sig)
+	fmt.Fprintf(os.Stderr, "hib restore: %v during the restore, so hib stops\n", sig)
 	code := exitFailed
 	if s, ok := sig.(syscall.Signal); ok {
 		code = 128 + int(s)
 	}
 	return code, errCanceled
-}
-
-func closed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }
 
 func exitCodeOf(code int) <-chan int {

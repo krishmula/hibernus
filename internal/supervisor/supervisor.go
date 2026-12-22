@@ -23,20 +23,24 @@ const maxSocketPath = 100
 // Config is what a Supervisor knows about its workload from the start.
 type Config struct {
 	Workload string
-	Store    string           // the folder that holds restore points, one subfolder per workload
-	Command  manifest.Command // how the training process started, recorded in each manifest
+	Store    string // the folder that holds restore points, one subfolder per workload
 
 	// Remote is where a checkpoint is published before it counts as done. Nil means the restore
 	// point stays in Store, and a checkpoint is done as soon as its manifest is written.
 	Remote *Remote
 
-	// Snapshot makes the process snapshot. Nil means restore points hold only the application
-	// checkpoint, and NoSnapshot says why, for the manifest.
+	// Snapshot makes the process snapshot. Nil means this host cannot checkpoint, and NoSnapshot
+	// says why.
 	Snapshot   Snapshotter
 	NoSnapshot string
 	// Output is the file the training process writes to. The manifest records it, so that a
-	// restore from the process snapshot can put the file back where CRIU expects it.
+	// restore can put the file back where CRIU expects it.
 	Output string
+	// Fingerprint is this host's compatibility fingerprint, recorded in each manifest.
+	Fingerprint manifest.Fingerprint
+	// Sequence is the last completed checkpoint sequence of this workload: 0 on a fresh run, or
+	// the restored manifest's sequence on a restore.
+	Sequence int
 }
 
 // Snapshotter makes the process snapshot of the training process.
@@ -56,37 +60,30 @@ type Remote struct {
 type Supervisor struct {
 	cfg Config
 
-	// mu guards the fields in this block. handle, join, ChildExited, giveUp, and publish take it,
-	// and every method they call runs with it already held.
-	mu           sync.Mutex
-	state        State
-	step         int
-	resume       *protocol.Resume // what initialize answers; nil for a fresh run
-	host         *host            // what initialize reported, recorded in each manifest; nil before initialize
-	attempt      *attempt         // the latest checkpoint, in progress or finished
-	err          string           // why the workload Failed
-	pid          int              // the training process, for the process snapshot
-	finishing    bool             // the process snapshot or the upload runs; the training process may already be gone
-	restoreEnded chan struct{}    // closed when Restoring ends; nil for a fresh run
+	// mu guards the fields in this block. handle, join, ChildExited, RestoreSucceeded,
+	// RestoreFailed, giveUp, dump, and publish take it, and every method they call runs with it
+	// already held.
+	mu        sync.Mutex
+	state     State
+	sequence  int
+	attempt   *attempt // the latest checkpoint, in progress or finished
+	err       string   // why the workload Failed
+	pid       int      // the training process, for the process snapshot
+	finishing bool     // the process snapshot or the upload runs; the training process may already be gone
 
-	work sync.WaitGroup // uploads in flight, so hib run doesn't exit under one
+	work sync.WaitGroup // dumps and uploads in flight, so hib run/restore doesn't exit under one
 }
 
-// host is the checkpoint host's fingerprint and the interpreter that collected it.
-type host struct {
-	fingerprint manifest.Fingerprint
-	python      string
-}
-
-// New makes a Supervisor. With resume nil, it starts in Running. With resume set, it starts in
-// Restoring and hands resume to the training hook when the hook asks initialize.
-func New(cfg Config, resume *protocol.Resume) *Supervisor {
-	s := &Supervisor{cfg: cfg, state: Running}
-	if resume != nil {
+// New makes a Supervisor. With restoring false, it starts in Running. With restoring true, it
+// starts in Restoring until RestoreSucceeded or RestoreFailed is called.
+func New(cfg Config, restoring bool) *Supervisor {
+	s := &Supervisor{
+		cfg:      cfg,
+		state:    Running,
+		sequence: cfg.Sequence,
+	}
+	if restoring {
 		s.state = Restoring
-		s.step = resume.Step
-		s.resume = resume
-		s.restoreEnded = make(chan struct{})
 	}
 	return s
 }
@@ -98,8 +95,32 @@ func (s *Supervisor) TrainingProcess(pid int) {
 	s.pid = pid
 }
 
-// Restored is closed when Restoring ends, through restored or initialize.
-func (s *Supervisor) Restored() <-chan struct{} { return s.restoreEnded }
+// RestoreSucceeded moves a restoring Supervisor to Running and records the restored process's PID.
+// If a hib checkpoint arrived while Restoring, it begins the checkpoint immediately.
+func (s *Supervisor) RestoreSucceeded(pid int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != Restoring {
+		return
+	}
+	s.pid = pid
+	if s.attempt != nil {
+		s.state = Checkpointing
+		s.beginCapture(s.attempt)
+		return
+	}
+	s.state = Running
+}
+
+// RestoreFailed moves a restoring Supervisor to Failed and answers any queued hib checkpoint.
+func (s *Supervisor) RestoreFailed(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != Restoring {
+		return
+	}
+	s.fail(reason)
+}
 
 // Checkpointed reports whether the workload's latest checkpoint finished.
 func (s *Supervisor) Checkpointed() bool {
@@ -108,8 +129,8 @@ func (s *Supervisor) Checkpointed() bool {
 	return s.state == Checkpointed
 }
 
-// Settle waits for an upload in flight. hib run calls it after the training process exits, so
-// that it doesn't leave while the upload still runs.
+// Settle waits for a dump or upload in flight. hib run and hib restore call it after the training
+// process exits, so they don't leave while an upload still runs.
 func (s *Supervisor) Settle() { s.work.Wait() }
 
 func (s *Supervisor) ChildExited(code int) {
@@ -178,14 +199,6 @@ func (s *Supervisor) serveConn(conn net.Conn) {
 	defer conn.Close()
 	scanner := bufio.NewScanner(conn)
 	encoder := json.NewEncoder(conn)
-	// After app_checkpoint, the training hook closes this connection and waits for SIGCONT. The
-	// close means it is ready for the process snapshot.
-	paused := false
-	defer func() {
-		if paused {
-			s.trainingHookPaused()
-		}
-	}()
 	for scanner.Scan() {
 		var req protocol.Request
 		var reply any
@@ -193,7 +206,6 @@ func (s *Supervisor) serveConn(conn net.Conn) {
 			reply = protocol.Refusal{Reason: "bad message: " + err.Error()}
 		} else {
 			reply = s.handle(req)
-			paused = req.Op == protocol.OpAppCheckpoint
 		}
 		if reply == nil {
 			continue
@@ -204,7 +216,7 @@ func (s *Supervisor) serveConn(conn net.Conn) {
 	}
 }
 
-// handle answers one message. A nil answer means no reply.
+// handle answers one message.
 func (s *Supervisor) handle(req protocol.Request) any {
 	if req.Op == protocol.OpCheckpoint {
 		// It waits until the checkpoint ends, so it must not hold the lock while it waits.
@@ -217,15 +229,6 @@ func (s *Supervisor) handle(req protocol.Request) any {
 	switch req.Op {
 	case protocol.OpStatus:
 		return s.status()
-	case protocol.OpInitialize:
-		return s.initialize(req.Fingerprint, req.Python)
-	case protocol.OpRestored:
-		return s.restored(req.Step, req.Fingerprint, req.Python)
-	case protocol.OpBoundary:
-		return s.boundary(req.Step)
-	case protocol.OpAppCheckpoint:
-		s.appCheckpointWritten(req.Files, req.Error)
-		return nil
 	default:
 		return protocol.Refusal{Reason: fmt.Sprintf("unknown op %q", req.Op)}
 	}
@@ -233,7 +236,7 @@ func (s *Supervisor) handle(req protocol.Request) any {
 
 // status copies the fields it reports, because the reply is sent after s.mu is released.
 func (s *Supervisor) status() protocol.StatusReply {
-	reply := protocol.StatusReply{State: string(s.state), Step: s.step}
+	reply := protocol.StatusReply{State: string(s.state), Sequence: s.sequence}
 	if s.state == Checkpointed {
 		location := s.attempt.result.Location
 		reply.Location = &location
@@ -243,71 +246,4 @@ func (s *Supervisor) status() protocol.StatusReply {
 		reply.Error = &reason
 	}
 	return reply
-}
-
-// initialize answers the training hook's first message: where training begins. It keeps the
-// fingerprint the hook sends, for the manifests of later checkpoints. hib restore has already
-// compared this host's fingerprint with the restore point's before it started the training process.
-func (s *Supervisor) initialize(fingerprint *manifest.Fingerprint, python string) any {
-	if refusal := s.keepHost("initialize", fingerprint, python); refusal != nil {
-		return refusal
-	}
-	// Only a restore from the application checkpoint reaches this point in Restoring: the training
-	// process starts over, and s.resume tells it which step to load. A restored process snapshot
-	// never sends initialize. It wakes up already past it.
-	if s.state == Restoring {
-		s.endRestoring()
-	}
-	return protocol.InitializeReply{Resume: s.resume}
-}
-
-// restored answers a training process that a restore from the process snapshot brought back. It
-// woke up at the step the restore point holds, so it never asks initialize. The training hook
-// waits for this answer before it trains, so a refusal here leaves nothing half done.
-func (s *Supervisor) restored(step int, fingerprint *manifest.Fingerprint, python string) any {
-	if s.state != Restoring {
-		return protocol.Refusal{Reason: fmt.Sprintf("restored arrives only during a restore, and the workload is %s", s.state)}
-	}
-	if step != s.step {
-		return protocol.Refusal{Reason: fmt.Sprintf("the training process is at step %d, but the restore point holds step %d", step, s.step)}
-	}
-	if refusal := s.keepHost("restored", fingerprint, python); refusal != nil {
-		return refusal
-	}
-	s.endRestoring()
-	return protocol.RestoredReply{Continue: true}
-}
-
-// keepHost checks and keeps the fingerprint the training hook sends, for the manifests of later
-// checkpoints.
-func (s *Supervisor) keepHost(op string, fingerprint *manifest.Fingerprint, python string) *protocol.Refusal {
-	if fingerprint == nil || python == "" {
-		return &protocol.Refusal{Reason: op + " carries no fingerprint and python; update the training hook"}
-	}
-	if err := fingerprint.Complete(); err != nil {
-		return &protocol.Refusal{Reason: err.Error()}
-	}
-	s.host = &host{fingerprint: *fingerprint, python: python}
-	return nil
-}
-
-// endRestoring moves to Running, or begins a hib checkpoint that arrived during Restoring and waits.
-func (s *Supervisor) endRestoring() {
-	close(s.restoreEnded)
-	s.state = Running
-	if s.attempt != nil {
-		s.state = Checkpointing
-	}
-}
-
-func (s *Supervisor) boundary(step int) any {
-	s.step = step
-	switch s.state {
-	case Running:
-		return protocol.BoundaryReply{Pause: false}
-	case Checkpointing:
-		return s.pause()
-	default:
-		return protocol.Refusal{Reason: fmt.Sprintf("the workload is %s, so training stops here", s.state)}
-	}
 }

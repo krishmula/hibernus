@@ -1,9 +1,6 @@
 package supervisor
 
 import (
-	"encoding/json"
-	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,116 +47,100 @@ func receive(t *testing.T, answer <-chan protocol.CheckpointReply) protocol.Chec
 	}
 }
 
-func boundary(t *testing.T, path string, step int) protocol.BoundaryReply {
+func testConfig(t *testing.T, snap Snapshotter) Config {
 	t.Helper()
-	var reply protocol.BoundaryReply
-	if err := protocol.Send(path, protocol.Request{Op: "boundary", Step: step}, &reply); err != nil {
-		t.Fatalf("boundary %d: %v", step, err)
-	}
-	return reply
-}
-
-// tell sends a message that gets no reply, such as app_checkpoint.
-func tell(t *testing.T, path string, req protocol.Request) {
-	t.Helper()
-	conn, err := net.Dial("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		t.Fatal(err)
+	return Config{
+		Workload:    "w",
+		Store:       t.TempDir(),
+		Snapshot:    snap,
+		Output:      "/run/hib/w.log",
+		Fingerprint: checkpointHost,
 	}
 }
 
-// writeStepFile does what the training hook does after "pause": it writes the stand-in
-// application checkpoint and reports it.
-func writeStepFile(t *testing.T, path, dir string, step int) {
-	t.Helper()
-	file := filepath.Join(dir, "step.json")
-	if err := os.WriteFile(file, fmt.Appendf(nil, `{"step": %d}`, step), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tell(t, path, protocol.Request{Op: "app_checkpoint", Files: []string{file}})
-}
-
-// finishCheckpoint does what the training hook does at the first update boundary after a checkpoint
-// request: it pauses and writes the application checkpoint.
-func finishCheckpoint(t *testing.T, path string, step int) {
-	t.Helper()
-	waitForState(t, path, "Checkpointing")
-	reply := boundary(t, path, step)
-	if !reply.Pause {
-		t.Fatalf("boundary in Checkpointing = %+v, want a pause", reply)
-	}
-	writeStepFile(t, path, reply.Dir, step)
-}
-
-// checkpointed returns a Supervisor's socket path after a checkpoint at step 2, and the restore point folder.
+// checkpointed returns a Supervisor's socket path after a checkpoint, and the restore point folder.
 func checkpointed(t *testing.T) (path, root string) {
 	t.Helper()
-	store := t.TempDir()
-	path = serve(t, New(Config{Workload: "w", Store: store}, nil))
-	answer := requestCheckpoint(t, path, 5*time.Second)
-	finishCheckpoint(t, path, 2)
-	receive(t, answer)
-	return path, filepath.Join(store, "w", "step-2")
+	snap := newFakeSnapshotter()
+	sup := New(testConfig(t, snap), false)
+	sup.TrainingProcess(4242)
+	path = serve(t, sup)
+	reply := receive(t, requestCheckpoint(t, path, 5*time.Second))
+	if !reply.OK {
+		t.Fatalf("checkpoint failed: %+v", reply)
+	}
+	return path, reply.Location
 }
 
 func TestCheckpointWritesARestorePoint(t *testing.T) {
-	store := t.TempDir()
-	path := serve(t, New(Config{Workload: "w", Store: store}, nil))
-	answer := requestCheckpoint(t, path, 5*time.Second)
-	waitForState(t, path, "Checkpointing")
+	snap := newFakeSnapshotter()
+	sup := New(testConfig(t, snap), false)
+	sup.TrainingProcess(4242)
+	path := serve(t, sup)
 
-	reply := boundary(t, path, 2)
-	if !reply.Pause || reply.Dir != filepath.Join(store, "w", "step-2", "app") {
-		t.Fatalf("boundary in Checkpointing = %+v, want a pause with the app folder", reply)
+	got := receive(t, requestCheckpoint(t, path, 5*time.Second))
+	if !got.OK || got.Manifest == nil || got.Manifest.Sequence != 1 {
+		t.Fatalf("checkpoint = %+v, want ok at sequence 1", got)
 	}
-	writeStepFile(t, path, reply.Dir, 2)
-
-	root := filepath.Join(store, "w", "step-2")
-	if got := receive(t, answer); !got.OK || got.Location != root || got.Manifest == nil || got.Manifest.Step != 2 {
-		t.Fatalf("checkpoint = %+v, want ok at %s for step 2", got, root)
-	}
-	m, err := manifest.Load(root)
+	m, err := manifest.Load(got.Location)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Layers.ApplicationCheckpoint.Verify(root); err != nil {
-		t.Fatal(err)
+	if m.Sequence != 1 || m.Fingerprint != checkpointHost || m.Output != "/run/hib/w.log" {
+		t.Fatalf("manifest = %+v, want sequence 1, fingerprint %+v, output /run/hib/w.log", m, checkpointHost)
 	}
-	if m.Layers.ProcessSnapshot.Status != manifest.StatusFailed {
-		t.Fatalf("process snapshot status = %s, want failed", m.Layers.ProcessSnapshot.Status)
+	if err := m.Verify(got.Location); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestTheManifestRecordsTheFingerprintFromInitialize(t *testing.T) {
-	_, root := checkpointed(t)
-	m, err := manifest.Load(root)
-	if err != nil {
-		t.Fatal(err)
+func TestCheckpointSequenceIncrementsAcrossRestore(t *testing.T) {
+	snap := newFakeSnapshotter()
+	cfg := testConfig(t, snap)
+	cfg.Sequence = 2
+	sup := New(cfg, true)
+	path := serve(t, sup)
+	sup.RestoreSucceeded(4242)
+
+	got := receive(t, requestCheckpoint(t, path, 5*time.Second))
+	if !got.OK || got.Manifest == nil || got.Manifest.Sequence != 3 {
+		t.Fatalf("checkpoint after restore from sequence 2 = %+v, want sequence 3", got)
 	}
-	if m.Fingerprint != checkpointHost || m.Python != testPython {
-		t.Fatalf("manifest fingerprint = %+v, python = %q; want %+v and %q", m.Fingerprint, m.Python, checkpointHost, testPython)
+	if st := status(t, path); st.State != "Checkpointed" || st.Sequence != 3 {
+		t.Fatalf("status = %+v, want Checkpointed at sequence 3", st)
 	}
 }
 
-func TestACheckpointBeforeInitializeFails(t *testing.T) {
-	path := serveWithoutInitialize(t, New(Config{Workload: "w", Store: t.TempDir()}, nil))
-	answer := requestCheckpoint(t, path, 5*time.Second)
-	finishCheckpoint(t, path, 2)
-	if got := receive(t, answer); got.OK || !strings.Contains(got.Error, "fingerprint is unknown") {
-		t.Fatalf("checkpoint before initialize = %+v, want a failure about the fingerprint", got)
+func TestCheckpointWithIncompleteFingerprintFails(t *testing.T) {
+	snap := newFakeSnapshotter()
+	cfg := testConfig(t, snap)
+	cfg.Fingerprint.Driver = ""
+	sup := New(cfg, false)
+	sup.TrainingProcess(4242)
+	path := serve(t, sup)
+
+	got := receive(t, requestCheckpoint(t, path, 5*time.Second))
+	if got.OK || !strings.Contains(got.Error, "driver") {
+		t.Fatalf("checkpoint with incomplete fingerprint = %+v, want a failure naming driver", got)
 	}
 }
 
 func TestRequestsDuringACheckpointShareItsAnswer(t *testing.T) {
-	path := serve(t, New(Config{Workload: "w", Store: t.TempDir()}, nil))
+	snap := newFakeSnapshotter()
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	snap.during = func() {
+		close(started)
+		<-gate
+	}
+	sup := New(testConfig(t, snap), false)
+	sup.TrainingProcess(4242)
+	path := serve(t, sup)
+
 	first := requestCheckpoint(t, path, 5*time.Second)
-	waitForState(t, path, "Checkpointing")
+	<-started
 	second := requestCheckpoint(t, path, 5*time.Second)
-	finishCheckpoint(t, path, 2)
+	close(gate)
 
 	a, b := receive(t, first), receive(t, second)
 	if !a.OK || b.Location != a.Location {
@@ -169,8 +150,8 @@ func TestRequestsDuringACheckpointShareItsAnswer(t *testing.T) {
 
 func TestStatusAfterACheckpointReportsTheRestorePoint(t *testing.T) {
 	path, root := checkpointed(t)
-	if got := status(t, path); got.State != "Checkpointed" || got.Location == nil || *got.Location != root {
-		t.Fatalf("status after the checkpoint = %+v, want Checkpointed at %s", got, root)
+	if got := status(t, path); got.State != "Checkpointed" || got.Sequence != 1 || got.Location == nil || *got.Location != root {
+		t.Fatalf("status after the checkpoint = %+v, want Checkpointed at sequence 1, %s", got, root)
 	}
 }
 
@@ -182,29 +163,29 @@ func TestCheckpointAfterACheckpointReturnsTheSameRestorePoint(t *testing.T) {
 }
 
 func TestCheckpointFailsAtTheDeadline(t *testing.T) {
-	path := serve(t, New(Config{Workload: "w", Store: t.TempDir()}, nil))
+	snap := newFakeSnapshotter()
+	snap.hang = true
+	cfg := testConfig(t, snap)
+	sup := New(cfg, false)
+	sup.TrainingProcess(4242)
+	path := serve(t, sup)
+
 	answer := receive(t, requestCheckpoint(t, path, 300*time.Millisecond))
 	if answer.OK || answer.State != "Failed" {
-		t.Fatalf("checkpoint with no update boundary = %+v, want Failed", answer)
+		t.Fatalf("checkpoint with stuck dump = %+v, want Failed", answer)
 	}
 	if got := status(t, path); got.State != "Failed" || got.Error == nil {
 		t.Fatalf("status after the deadline = %+v, want Failed with an error", got)
 	}
-}
-
-func TestCheckpointFailsWhenTrainingDies(t *testing.T) {
-	sup := New(Config{Workload: "w", Store: t.TempDir()}, nil)
-	path := serve(t, sup)
-	answer := requestCheckpoint(t, path, 5*time.Second)
-	waitForState(t, path, "Checkpointing")
-	sup.ChildExited(1)
-	if got := receive(t, answer); got.OK || got.State != "Failed" {
-		t.Fatalf("checkpoint after the training process died = %+v, want Failed", got)
+	// No manifest should be left in the store.
+	matches, _ := filepath.Glob(filepath.Join(cfg.Store, "w", "*", manifest.FileName))
+	if len(matches) != 0 {
+		t.Fatalf("found manifests after failed checkpoint: %v", matches)
 	}
 }
 
 func TestCheckpointAfterTrainingFinished(t *testing.T) {
-	sup := New(Config{Workload: "w", Store: t.TempDir()}, nil)
+	sup := New(testConfig(t, newFakeSnapshotter()), false)
 	path := serve(t, sup)
 	sup.ChildExited(0)
 	if got := receive(t, requestCheckpoint(t, path, 5*time.Second)); got.OK || got.State != "Finished" {
@@ -212,30 +193,35 @@ func TestCheckpointAfterTrainingFinished(t *testing.T) {
 	}
 }
 
-func TestRestoringHandsBackTheStepAndQueuesACheckpoint(t *testing.T) {
-	resume := &protocol.Resume{Step: 7, Files: []string{"/restore/app/step.json"}}
-	path := serve(t, New(Config{Workload: "w", Store: t.TempDir()}, resume))
+func TestRestoreSucceededBeginsAQueuedCheckpoint(t *testing.T) {
+	snap := newFakeSnapshotter()
+	cfg := testConfig(t, snap)
+	cfg.Sequence = 4
+	sup := New(cfg, true)
+	path := serve(t, sup)
 
-	if got := status(t, path); got.State != "Restoring" || got.Step != 7 {
-		t.Fatalf("status = %+v, want Restoring at step 7", got)
-	}
 	answer := requestCheckpoint(t, path, 5*time.Second)
 	time.Sleep(50 * time.Millisecond)
 	if got := status(t, path); got.State != "Restoring" {
 		t.Fatalf("a checkpoint during Restoring moved the state to %s", got.State)
 	}
 
-	if reply := initialize(t, path); reply.Resume == nil || reply.Resume.Step != 7 {
-		t.Fatalf("initialize = %+v, want resume at step 7", reply)
+	sup.RestoreSucceeded(4242)
+	if got := receive(t, answer); !got.OK || got.Manifest == nil || got.Manifest.Sequence != 5 {
+		t.Fatalf("queued checkpoint = %+v, want ok at sequence 5", got)
 	}
-	if got := status(t, path); got.State != "Checkpointing" {
-		t.Fatalf("state after initialize = %s, want the queued checkpoint to begin", got.State)
-	}
+}
 
-	reply := boundary(t, path, 8)
-	writeStepFile(t, path, reply.Dir, 8)
-	if got := receive(t, answer); !got.OK || got.Manifest.Step != 8 {
-		t.Fatalf("queued checkpoint = %+v, want a restore point at step 8", got)
+func TestRestoreFailedFailsAQueuedCheckpoint(t *testing.T) {
+	sup := New(testConfig(t, newFakeSnapshotter()), true)
+	path := serve(t, sup)
+
+	answer := requestCheckpoint(t, path, 5*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	sup.RestoreFailed("criu restore failed")
+
+	if got := receive(t, answer); got.OK || got.State != "Failed" || !strings.Contains(got.Error, "criu restore failed") {
+		t.Fatalf("queued checkpoint after RestoreFailed = %+v, want Failed", got)
 	}
 }
 
@@ -256,21 +242,5 @@ func TestGiveUpAt(t *testing.T) {
 	}
 }
 
-func TestRestoredBeginsACheckpointQueuedDuringRestoring(t *testing.T) {
-	_, path := restoreFromSnapshot(t)
-	answer := requestCheckpoint(t, path, 5*time.Second)
-	time.Sleep(50 * time.Millisecond)
-
-	if _, err := restored(path, 7); err != nil {
-		t.Fatalf("restored: %v", err)
-	}
-	if got := status(t, path); got.State != "Checkpointing" {
-		t.Fatalf("state after restored = %s, want the queued checkpoint to begin", got.State)
-	}
-
-	reply := boundary(t, path, 8)
-	writeStepFile(t, path, reply.Dir, 8)
-	if got := receive(t, answer); !got.OK || got.Manifest.Step != 8 {
-		t.Fatalf("queued checkpoint = %+v, want a restore point at step 8", got)
-	}
-}
+// unused helper check: ensure os is referenced when verifying files.
+var _ = os.Stat

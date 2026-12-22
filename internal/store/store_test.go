@@ -22,9 +22,9 @@ var bg = context.Background()
 // testAttempt is the checkpoint attempt that the tests publish under.
 const testAttempt = "20261119T000000Z-0000abcd"
 
-// at names the restore point of workload at step, published under testAttempt.
-func at(workload string, step int) layout.RestorePoint {
-	return layout.RestorePoint{Workload: workload, Step: step, Attempt: testAttempt}
+// at names the restore point of workload at sequence, published under testAttempt.
+func at(workload string, sequence int) layout.RestorePoint {
+	return layout.RestorePoint{Workload: workload, Sequence: sequence, Attempt: testAttempt}
 }
 
 func writeFile(t *testing.T, dir, name, content string) string {
@@ -49,30 +49,23 @@ func obj(content string) Object {
 	return Object{Size: int64(len(content)), Sha256: sum(content)}
 }
 
-// makeRestorePoint writes a small restore point folder with both layers and a manifest.
-func makeRestorePoint(t *testing.T, workload string, step int) string {
+// makeRestorePoint writes a small restore point folder with process snapshot files and a manifest.
+func makeRestorePoint(t *testing.T, workload string, sequence int) string {
 	t.Helper()
 	root := t.TempDir()
-	writeFile(t, root, "app/app.pt", "application checkpoint bytes")
+	writeFile(t, root, "output.log", "training output\n")
 	writeFile(t, root, "process/pages-1.img", strings.Repeat("p", 5000))
-	app, err := manifest.Describe(root, []string{"app/app.pt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	process, err := manifest.Describe(root, []string{"process/pages-1.img"})
+	files, err := manifest.Describe(root, []string{"output.log", "process/pages-1.img"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := manifest.Manifest{
 		SchemaVersion: manifest.SchemaVersion,
 		Workload:      workload,
-		Step:          step,
+		Sequence:      sequence,
 		CreatedAt:     time.Unix(1700000000, 0).UTC(),
-		Command:       manifest.Command{Argv: []string{"python", "train.py"}, Cwd: "/work", Env: map[string]string{}},
-		Layers: manifest.Layers{
-			ApplicationCheckpoint: manifest.Layer{Status: manifest.StatusOK, Files: app},
-			ProcessSnapshot:       manifest.Layer{Status: manifest.StatusOK, Files: process},
-		},
+		Output:        "/tmp/hib-0/" + workload + ".log",
+		Files:         files,
 	}
 	if err := manifest.Write(root, m); err != nil {
 		t.Fatal(err)
@@ -272,25 +265,25 @@ func TestPublishPutsTheManifestLast(t *testing.T) {
 	if len(puts) != 3 {
 		t.Fatalf("stored %v, want 3 files", puts)
 	}
-	if last := puts[len(puts)-1]; last != "demo/step-5-20261119T000000Z-0000abcd/manifest.json" {
+	if last := puts[len(puts)-1]; last != "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json" {
 		t.Fatalf("the last file stored was %q, want the manifest", last)
 	}
 	rest := slices.Clone(puts[:len(puts)-1])
 	slices.Sort(rest)
-	if want := []string{"demo/step-5-20261119T000000Z-0000abcd/app/app.pt", "demo/step-5-20261119T000000Z-0000abcd/process/pages-1.img"}; !slices.Equal(rest, want) {
+	if want := []string{"demo/ckpt-5-20261119T000000Z-0000abcd/output.log", "demo/ckpt-5-20261119T000000Z-0000abcd/process/pages-1.img"}; !slices.Equal(rest, want) {
 		t.Fatalf("stored %v before the manifest, want %v", rest, want)
 	}
 }
 
-func TestPublishNamesTheFilesFromTheManifestsWorkloadAndStep(t *testing.T) {
+func TestPublishNamesTheFilesFromTheManifestsWorkloadAndSequence(t *testing.T) {
 	mem := NewMemory()
-	if err := Publish(bg, mem, makeRestorePoint(t, "run-2", 1200), testAttempt); err != nil {
+	if err := Publish(bg, mem, makeRestorePoint(t, "run-2", 12), testAttempt); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, key := range mem.Puts() {
-		if !strings.HasPrefix(key, "run-2/step-1200-20261119T000000Z-0000abcd/") {
-			t.Errorf("key %q is not under run-2/step-1200/", key)
+		if !strings.HasPrefix(key, "run-2/ckpt-12-20261119T000000Z-0000abcd/") {
+			t.Errorf("key %q is not under run-2/ckpt-12-...", key)
 		}
 	}
 }
@@ -298,7 +291,7 @@ func TestPublishNamesTheFilesFromTheManifestsWorkloadAndStep(t *testing.T) {
 func TestPublishRefusesAFolderWithoutAManifest(t *testing.T) {
 	mem := NewMemory()
 	root := t.TempDir()
-	writeFile(t, root, "app/app.pt", "bytes")
+	writeFile(t, root, "process/pages-1.img", "bytes")
 
 	if err := Publish(bg, mem, root, testAttempt); err == nil {
 		t.Fatal("Publish of a folder without a manifest succeeded")
@@ -321,7 +314,7 @@ func TestAFailedUploadLeavesNoManifestInTheStore(t *testing.T) {
 		t.Fatal("Publish succeeded although an upload failed")
 	}
 
-	if _, err := mem.Stat(bg, "demo/step-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(err, ErrNotFound) {
+	if _, err := mem.Stat(bg, "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the store holds a manifest after a failed upload (%v): a half-uploaded restore point would look complete", err)
 	}
 }
@@ -341,11 +334,11 @@ func TestPublishCanBeRetriedAfterAFailure(t *testing.T) {
 		t.Fatal("the first Publish should have failed")
 	}
 
-	if err := Publish(bg, mem, root, testAttempt); err != nil { // app.pt is already stored, and that is fine
+	if err := Publish(bg, mem, root, testAttempt); err != nil { // output.log is already stored, and that is fine
 		t.Fatalf("the retry failed: %v", err)
 	}
 
-	if _, err := mem.Stat(bg, "demo/step-5-20261119T000000Z-0000abcd/manifest.json"); err != nil {
+	if _, err := mem.Stat(bg, "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json"); err != nil {
 		t.Fatalf("no manifest after the retry: %v", err)
 	}
 }
@@ -364,14 +357,14 @@ func TestPublishingTheSameRestorePointTwiceIsFine(t *testing.T) {
 
 func TestPublishRefusesToChangeAFileThatIsAlreadyStored(t *testing.T) {
 	mem := NewMemory()
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/app/app.pt", []byte("someone else's bytes"))
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/output.log", []byte("someone else's bytes"))
 
 	err := Publish(bg, mem, makeRestorePoint(t, "demo", 5), testAttempt)
 
 	if err == nil || !strings.Contains(err.Error(), "different content") {
 		t.Fatalf("Publish error = %v, want one that says the stored file has different content", err)
 	}
-	if _, statErr := mem.Stat(bg, "demo/step-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(statErr, ErrNotFound) {
+	if _, statErr := mem.Stat(bg, "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(statErr, ErrNotFound) {
 		t.Fatalf("a manifest was stored over a conflicting file (%v)", statErr)
 	}
 }
@@ -389,7 +382,7 @@ func TestPublishCatchesAnUploadThatArrivedCorrupted(t *testing.T) {
 		t.Fatal("Publish succeeded although a stored file differs from the manifest")
 	}
 
-	if _, err := mem.Stat(bg, "demo/step-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(err, ErrNotFound) {
+	if _, err := mem.Stat(bg, "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a manifest was stored after a corrupted upload (%v)", err)
 	}
 }
@@ -397,23 +390,23 @@ func TestPublishCatchesAnUploadThatArrivedCorrupted(t *testing.T) {
 func TestPublishRefusesAFileThatChangedAfterTheManifestWasWritten(t *testing.T) {
 	mem := NewMemory()
 	root := makeRestorePoint(t, "demo", 5)
-	writeFile(t, root, "app/app.pt", "application checkpoint BYTES") // same length as before, other bytes
+	writeFile(t, root, "output.log", "TRAINING output\n") // same length as before, other bytes
 
 	err := Publish(bg, mem, root, testAttempt)
 
 	if !errors.Is(err, ErrMismatch) {
 		t.Fatalf("Publish error = %v, want ErrMismatch", err)
 	}
-	if _, statErr := mem.Stat(bg, "demo/step-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(statErr, ErrNotFound) {
+	if _, statErr := mem.Stat(bg, "demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json"); !errors.Is(statErr, ErrNotFound) {
 		t.Fatalf("a manifest was stored for a restore point whose file changed (%v)", statErr)
 	}
 }
 
 // --- Fetch ---
 
-func publish(t *testing.T, mem *Memory, workload string, step int) {
+func publish(t *testing.T, mem *Memory, workload string, sequence int) {
 	t.Helper()
-	if err := Publish(bg, mem, makeRestorePoint(t, workload, step), testAttempt); err != nil {
+	if err := Publish(bg, mem, makeRestorePoint(t, workload, sequence), testAttempt); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -428,34 +421,32 @@ func TestFetchBringsBackWhatPublishStored(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if m.Workload != "demo" || m.Step != 5 {
-		t.Fatalf("Fetch returned the manifest of %q step %d", m.Workload, m.Step)
+	if m.Workload != "demo" || m.Sequence != 5 {
+		t.Fatalf("Fetch returned the manifest of %q sequence %d", m.Workload, m.Sequence)
 	}
-	if data, _ := os.ReadFile(filepath.Join(dest, "app", "app.pt")); string(data) != "application checkpoint bytes" {
-		t.Fatalf("app.pt holds %q", data)
+	if data, _ := os.ReadFile(filepath.Join(dest, "output.log")); string(data) != "training output\n" {
+		t.Fatalf("output.log holds %q", data)
 	}
 	loaded, err := manifest.Load(dest)
-	if err != nil || loaded.Step != 5 {
+	if err != nil || loaded.Sequence != 5 {
 		t.Fatalf("the manifest in the folder: %+v, %v", loaded, err)
 	}
-	for _, layer := range []manifest.Layer{loaded.Layers.ApplicationCheckpoint, loaded.Layers.ProcessSnapshot} {
-		if err := layer.Verify(dest); err != nil {
-			t.Fatalf("a fetched layer does not verify: %v", err)
-		}
+	if err := loaded.Verify(dest); err != nil {
+		t.Fatalf("fetched process snapshot does not verify: %v", err)
 	}
 	entries, _ := os.ReadDir(dest)
 	var names []string
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if want := []string{"app", "manifest.json", "process"}; !slices.Equal(names, want) {
+	if want := []string{"manifest.json", "output.log", "process"}; !slices.Equal(names, want) {
 		t.Fatalf("the folder holds %v, want only %v (no leftover temporary files)", names, want)
 	}
 }
 
 func TestFetchRefusesALocationWithoutAManifest(t *testing.T) {
 	mem := NewMemory()
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/app/app.pt", []byte("bytes")) // files, but the upload never finished
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/process/pages-1.img", []byte("bytes")) // files, but the upload never finished
 	dest := filepath.Join(t.TempDir(), "restored")
 
 	_, err := Fetch(bg, mem, at("demo", 5), dest)
@@ -469,13 +460,13 @@ func TestFetchRefusesALocationWithoutAManifest(t *testing.T) {
 func TestFetchRefusesACorruptFileAndLeavesNoManifest(t *testing.T) {
 	mem := NewMemory()
 	publish(t, mem, "demo", 5)
-	data, _ := mem.Data("demo/step-5-20261119T000000Z-0000abcd/app/app.pt")
+	data, _ := mem.Data("demo/ckpt-5-20261119T000000Z-0000abcd/process/pages-1.img")
 	data[0] ^= 0xff
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/app/app.pt", data)
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/process/pages-1.img", data)
 	dest := filepath.Join(t.TempDir(), "restored")
 
-	if _, err := Fetch(bg, mem, at("demo", 5), dest); err == nil {
-		t.Fatal("Fetch succeeded with a corrupted file")
+	if _, err := Fetch(bg, mem, at("demo", 5), dest); !errors.Is(err, ErrBadRestorePoint) {
+		t.Fatalf("Fetch with a corrupted process snapshot = %v, want ErrBadRestorePoint", err)
 	}
 
 	notExist(t, filepath.Join(dest, manifest.FileName))
@@ -492,34 +483,31 @@ func TestFetchRemovesAManifestLeftByAnEarlierAttempt(t *testing.T) {
 	notExist(t, filepath.Join(dest, manifest.FileName))
 }
 
-func TestFetchRefusesAManifestThatBelongsToAnotherStep(t *testing.T) {
+func TestFetchRefusesAManifestThatBelongsToAnotherSequence(t *testing.T) {
 	mem := NewMemory()
 	publish(t, mem, "demo", 5)
-	data, _ := mem.Data("demo/step-5-20261119T000000Z-0000abcd/manifest.json")
-	mem.Set("demo/step-6-20261119T000000Z-0000abcd/manifest.json", data) // step 5's manifest, filed under step 6
+	data, _ := mem.Data("demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json")
+	mem.Set("demo/ckpt-6-20261119T000000Z-0000abcd/manifest.json", data) // sequence 5's manifest, filed under sequence 6
 
 	_, err := Fetch(bg, mem, at("demo", 6), filepath.Join(t.TempDir(), "restored"))
 
-	if err == nil || !strings.Contains(err.Error(), "step 5") {
-		t.Fatalf("Fetch error = %v, want one that names step 5", err)
+	if err == nil || !strings.Contains(err.Error(), "sequence 5") {
+		t.Fatalf("Fetch error = %v, want one that names sequence 5", err)
 	}
 }
 
 func TestFetchRefusesAManifestThatListsAFileOutsideTheFolder(t *testing.T) {
 	mem := NewMemory()
 	evil := manifest.Manifest{
-		SchemaVersion: manifest.SchemaVersion, Workload: "demo", Step: 5,
-		Layers: manifest.Layers{ApplicationCheckpoint: manifest.Layer{
-			Status: manifest.StatusOK,
-			Files:  []manifest.File{{Path: "../escape", Size: 1, Sha256: "x"}},
-		}},
+		SchemaVersion: manifest.SchemaVersion, Workload: "demo", Sequence: 5,
+		Files: []manifest.File{{Path: "../escape", Size: 1, Sha256: "x"}},
 	}
 	data, err := json.Marshal(evil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/manifest.json", data)
-	mem.Set("demo/step-5-20261119T000000Z-0000abcd/../escape", []byte("x"))
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/manifest.json", data)
+	mem.Set("demo/ckpt-5-20261119T000000Z-0000abcd/../escape", []byte("x"))
 	parent := t.TempDir()
 	dest := filepath.Join(parent, "restored")
 
@@ -530,44 +518,14 @@ func TestFetchRefusesAManifestThatListsAFileOutsideTheFolder(t *testing.T) {
 	notExist(t, filepath.Join(parent, "escape"))
 }
 
-func TestABadProcessSnapshotFallsBackToTheApplicationCheckpoint(t *testing.T) {
-	const pages = "demo/step-5-20261119T000000Z-0000abcd/process/pages-1.img"
-	corrupt := NewMemory()
-	publish(t, corrupt, "demo", 5)
-	data, _ := corrupt.Data(pages)
-	data[0] ^= 0xff
-	corrupt.Set(pages, data)
+func TestFetchRejectsAMissingProcessSnapshotFile(t *testing.T) {
+	mem := NewMemory()
+	publish(t, mem, "demo", 5)
+	mem.Delete("demo/ckpt-5-20261119T000000Z-0000abcd/process/pages-1.img")
+	dest := filepath.Join(t.TempDir(), "restored")
 
-	missing := NewMemory()
-	publish(t, missing, "demo", 5)
-	missing.Delete(pages)
-
-	for name, mem := range map[string]*Memory{"corrupt": corrupt, "missing": missing} {
-		dest := filepath.Join(t.TempDir(), "restored")
-
-		m, err := Fetch(bg, mem, at("demo", 5), dest)
-		if err != nil {
-			t.Fatalf("%s process snapshot: Fetch = %v, want the restore point with the application checkpoint", name, err)
-		}
-
-		local, err := manifest.Load(dest)
-		if err != nil {
-			t.Fatalf("%s: no local manifest: %v", name, err)
-		}
-		for _, got := range []manifest.Manifest{m, local} {
-			process := got.Layers.ProcessSnapshot
-			if process.Status != manifest.StatusFailed || process.Error == nil || !strings.Contains(*process.Error, "process/pages-1.img") {
-				t.Fatalf("%s: process snapshot = %+v, want failed, naming the bad file", name, process)
-			}
-			if len(process.Files) != 0 {
-				t.Fatalf("%s: a failed process snapshot still lists files %+v", name, process.Files)
-			}
-			if got.Layers.ApplicationCheckpoint.Status != manifest.StatusOK {
-				t.Fatalf("%s: application checkpoint = %+v, want ok", name, got.Layers.ApplicationCheckpoint)
-			}
-		}
-		if err := local.Layers.ApplicationCheckpoint.Verify(dest); err != nil {
-			t.Fatalf("%s: the application checkpoint does not verify: %v", name, err)
-		}
+	if _, err := Fetch(bg, mem, at("demo", 5), dest); !errors.Is(err, ErrBadRestorePoint) {
+		t.Fatalf("Fetch with a missing process snapshot file = %v, want ErrBadRestorePoint", err)
 	}
+	notExist(t, filepath.Join(dest, manifest.FileName))
 }

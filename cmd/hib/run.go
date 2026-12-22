@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/krishmula/hibernus/internal/manifest"
+	"github.com/krishmula/hibernus/internal/fingerprint"
 	"github.com/krishmula/hibernus/internal/protocol"
 	"github.com/krishmula/hibernus/internal/supervisor"
 )
@@ -31,6 +31,9 @@ const killGrace = 10 * time.Second
 
 // outputPoll is how often hib looks for new output from the training process.
 const outputPoll = 50 * time.Millisecond
+
+// collectFingerprint reads this host's compatibility fingerprint. Tests can replace it.
+var collectFingerprint = fingerprint.Collect
 
 func runCommand(args []string) int {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -74,13 +77,17 @@ func runCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "hib run: %v\n", err)
 		return exitFailed
 	}
+	fp, err := collectFingerprint()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hib run: collect host fingerprint: %v\n", err)
+		return exitFailed
+	}
 
 	cfg := supervisor.Config{
-		Workload: *workload,
-		Store:    storeDir,
-		// The manifest records no environment variables yet, because they can hold secrets.
-		Command: manifest.Command{Argv: command, Cwd: cwd, Env: map[string]string{}},
-		Output:  protocol.OutputPath(*workload),
+		Workload:    *workload,
+		Store:       storeDir,
+		Output:      protocol.OutputPath(*workload),
+		Fingerprint: fp,
 	}
 	cfg.Snapshot, cfg.NoSnapshot = processSnapshotter(cfg.Output, cfg.Store)
 	if bucket != "" {
@@ -95,19 +102,17 @@ func runCommand(args []string) int {
 		}
 		cfg.Remote = remote
 	}
-	return supervise(cfg, nil)
+	return supervise(cfg, command, cwd)
 }
 
-// supervise runs the Supervisor for a fresh training process, from start to exit. hib run and the
-// application checkpoint path of hib restore use it. With resume nil, training starts fresh. With
-// resume set, the training hook loads the application checkpoint.
-func supervise(cfg supervisor.Config, resume *protocol.Resume) int {
-	se, err := openSession(cfg, resume)
+// supervise runs the Supervisor for a fresh training process, from start to exit.
+func supervise(cfg supervisor.Config, command []string, cwd string) int {
+	se, err := openSession(cfg, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hib: %v\n", err)
 		return exitFailed
 	}
-	process, output, err := startTraining(cfg)
+	process, output, err := startTraining(cfg, command, cwd)
 	if err != nil {
 		se.close()
 		fmt.Fprintf(os.Stderr, "hib: %v\n", err)
@@ -125,13 +130,13 @@ type session struct {
 	signals  chan os.Signal
 }
 
-func openSession(cfg supervisor.Config, resume *protocol.Resume) (*session, error) {
+func openSession(cfg supervisor.Config, restoring bool) (*session, error) {
 	listener, err := supervisor.Listen(protocol.SocketPath(cfg.Workload))
 	if err != nil {
 		return nil, err
 	}
 	se := &session{
-		sup:      supervisor.New(cfg, resume),
+		sup:      supervisor.New(cfg, restoring),
 		listener: listener,
 		served:   make(chan struct{}),
 		signals:  make(chan os.Signal, 2),
@@ -190,7 +195,7 @@ func waitFor(process *os.Process) <-chan int {
 // startTraining starts a fresh training process, and returns it with a reader of its output file.
 // The training process writes to a file, not to hib's terminal, because CRIU can't restore a
 // terminal that belongs to a process outside the snapshot.
-func startTraining(cfg supervisor.Config) (*os.Process, *os.File, error) {
+func startTraining(cfg supervisor.Config, command []string, cwd string) (*os.Process, *os.File, error) {
 	output, err := os.OpenFile(cfg.Output, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, nil, err
@@ -200,7 +205,7 @@ func startTraining(cfg supervisor.Config) (*os.Process, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	child := trainingProcess(cfg.Command, protocol.SocketPath(cfg.Workload), output, cfg.Snapshot != nil)
+	child := trainingProcess(command, cwd, output, cfg.Snapshot != nil)
 	if err := child.Start(); err != nil {
 		reader.Close()
 		return nil, nil, err
@@ -208,15 +213,14 @@ func startTraining(cfg supervisor.Config) (*os.Process, *os.File, error) {
 	return child.Process, reader, nil
 }
 
-// trainingProcess prepares the training process. It reads from /dev/null and writes to output, and
-// its environment tells the training hook where the socket is. With namespaces, it starts in its own
-// PID and mount namespaces, for the process snapshot.
-func trainingProcess(command manifest.Command, socketPath string, output *os.File, namespaces bool) *exec.Cmd {
-	child := exec.Command(command.Argv[0], command.Argv[1:]...)
-	child.Dir = command.Cwd
+// trainingProcess prepares the training process. It reads from /dev/null and writes to output.
+// With namespaces, it starts in its own PID and mount namespaces, for the process snapshot.
+func trainingProcess(argv []string, cwd string, output *os.File, namespaces bool) *exec.Cmd {
+	child := exec.Command(argv[0], argv[1:]...)
+	child.Dir = cwd
 	// Python buffers output to a file in large blocks, so without PYTHONUNBUFFERED a print would
 	// reach hib's output long after it ran.
-	child.Env = append(os.Environ(), protocol.SocketEnv+"="+socketPath, "PYTHONUNBUFFERED=1")
+	child.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
 	child.Stdout = output
 	child.Stderr = output
 	isolate(child, namespaces)
