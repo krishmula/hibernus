@@ -40,6 +40,8 @@ class FakeSupervisor:
         self._listener.bind(path)
         self._listener.listen()
         self._listener.settimeout(0.1)
+        self._lock = threading.Lock()
+        self._conn = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -51,24 +53,47 @@ class FakeSupervisor:
                 conn, _ = self._listener.accept()
             except TimeoutError:
                 continue
+            except OSError:
+                break
+            with self._lock:
+                if self._stop.is_set():
+                    conn.close()
+                    break
+                self._conn = conn
             conn.settimeout(None)
-            with conn, conn.makefile("rwb") as f:
-                for line in f:
-                    request = json.loads(line)
-                    self.requests.append(request)
-                    if request["op"] != "app_checkpoint":
-                        reply = self.replies[request["op"]]
-                        if isinstance(reply, list):  # one answer per request, in order
-                            reply = reply.pop(0)
-                        f.write(json.dumps(reply).encode() + b"\n")
-                        f.flush()
-            if self.requests and self.requests[-1]["op"] == "app_checkpoint":
+            try:
+                with conn, conn.makefile("rwb") as f:
+                    for line in f:
+                        request = json.loads(line)
+                        self.requests.append(request)
+                        if request["op"] != "app_checkpoint":
+                            reply = self.replies[request["op"]]
+                            if isinstance(reply, list):  # one answer per request, in order
+                                reply = reply.pop(0)
+                            f.write(json.dumps(reply).encode() + b"\n")
+                            f.flush()
+            except OSError:
+                if not self._stop.is_set():
+                    raise
+            finally:
+                with self._lock:
+                    if self._conn is conn:
+                        self._conn = None
+            if not self._stop.is_set() and self.requests and self.requests[-1]["op"] == "app_checkpoint":
                 os.kill(os.getpid(), signal.SIGCONT)
 
     def finish(self):
         self._stop.set()
-        self._thread.join(timeout=5)
+        with self._lock:
+            conn = self._conn
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            conn.close()
         self._listener.close()
+        self._thread.join(timeout=5)
         shutil.rmtree(self._dir)
 
 
@@ -141,17 +166,17 @@ def test_after_sigcont_the_hook_sends_restored_and_training_continues(tmp_path):
 
 def test_the_pause_lasts_until_sigcont(tmp_path, monkeypatch):
     sup = FakeSupervisor({"boundary": {"pause": True, "dir": str(tmp_path)}})
-    # This fake never sends SIGCONT itself. After 0.5 s, raise_signal sends it to the timer's own
+    # This fake never sends SIGCONT itself. After 0.15 s, raise_signal sends it to the timer's own
     # thread, not the main thread, as the kernel may do. A bare woke.wait() would never see it.
     monkeypatch.setattr(os, "kill", lambda pid, signum: None)
-    timer = threading.Timer(0.5, signal.raise_signal, [signal.SIGCONT])
+    timer = threading.Timer(0.15, signal.raise_signal, [signal.SIGCONT])
     start = time.monotonic()
     timer.start()
 
     sup.hook.boundary(7)
     sup.finish()
 
-    assert time.monotonic() - start >= 0.5
+    assert time.monotonic() - start >= 0.15
     assert sup.requests[-1]["op"] == "restored"
     assert signal.getsignal(signal.SIGCONT) == signal.SIG_DFL  # the hook put the old handler back
 

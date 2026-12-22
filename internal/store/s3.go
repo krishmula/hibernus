@@ -32,6 +32,8 @@ const (
 	conflictRetries = 3
 )
 
+var conflictRetryDelay = 200 * time.Millisecond
+
 // S3 is a Store that keeps files as objects in one S3 bucket. Credentials and the region come
 // from the standard AWS chain (environment, profile, or the instance role), never from Hibernus.
 type S3 struct {
@@ -121,7 +123,7 @@ func (s *S3) Put(ctx context.Context, key, src string, want Object) error {
 			return fmt.Errorf("%w: %s", ErrExists, key)
 		case (httpStatus(err) == 409 || apiCode(err) == "ConditionalRequestConflict") && attempt < conflictRetries:
 			select {
-			case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+			case <-time.After(time.Duration(attempt+1) * conflictRetryDelay):
 			case <-ctx.Done():
 				return ctx.Err()
 			}

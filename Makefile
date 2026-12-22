@@ -8,6 +8,8 @@ venv:
 	uv pip install -q --python .venv -e python
 
 check: build venv
+	@unformatted=$$(gofmt -l .); \
+	if [ -n "$$unformatted" ]; then echo "unformatted Go files:"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
 	go test -race ./...
 	@./bin/hib >/dev/null 2>&1; code=$$?; \

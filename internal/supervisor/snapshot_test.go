@@ -147,7 +147,7 @@ func TestWithoutASnapshotterTheManifestSaysWhy(t *testing.T) {
 func TestAStuckDumpStillLeavesTheApplicationCheckpointBeforeTheDeadline(t *testing.T) {
 	snap := newFakeSnapshotter()
 	snap.hang = true
-	ok, m := checkpointWithSnapshotBy(t, snap, nil, 2*time.Second)
+	ok, m := checkpointWithSnapshotBy(t, snap, nil, 300*time.Millisecond)
 
 	if !ok {
 		t.Fatal("the checkpoint failed at the deadline, but the application checkpoint was written")

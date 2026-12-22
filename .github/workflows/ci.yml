@@ -8,38 +8,102 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   check-and-e2e:
-    name: make check and make e2e
+    name: Go check and local e2e
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       - run: make check
-      - run: make e2e
+      - run: ./scripts/e2e.sh
 
   python-tests:
     name: Python tests (CPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-suffix: cpu-torch
+          cache-dependency-glob: python/pyproject.toml
       - name: Install the training hook with CPU PyTorch
         run: |
-          uv venv .venv
+          uv venv --python 3.12 .venv
           uv pip install --python .venv torch --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv -e 'python[train,dev]'
       - name: Run pytest
         working-directory: python
-        run: ../.venv/bin/python -m pytest -v
+        run: ../.venv/bin/python -m pytest -v --durations=10
+
+  s3-integration:
+    name: S3 integration (MinIO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start MinIO and create test bucket
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          mkdir -p /tmp/minio-data && chmod 777 /tmp/minio-data
+          docker run -d --name minio -p 9000:9000 \
+            -v /tmp/minio-data:/data \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            cgr.dev/chainguard/minio:latest server /data
+          for _ in $(seq 30); do
+            curl -sf http://localhost:9000/minio/health/live && break
+            sleep 0.5
+          done
+          aws --endpoint-url http://localhost:9000 s3 mb s3://hibernus-test
+      - name: Run S3 integration tests
+        env:
+          HIB_TEST_S3_BUCKET: hibernus-test
+          HIB_TEST_S3_ENDPOINT: http://localhost:9000
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_REGION: us-east-1
+        run: go test -race -short -v -run TestIntegrationS3 ./internal/store
+
+  linux-criu:
+    name: Linux root namespaces and CRIU e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: astral-sh/setup-uv@v6
+      - name: Install CRIU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends criu
+          sudo criu --version
+      - name: Build hib, root test binary, and venv
+        run: |
+          make build venv
+          go test -c -o /tmp/hib-cmd.test ./cmd/hib
+      - name: Run root namespace tests
+        run: sudo /tmp/hib-cmd.test -test.v -test.run TestAsRoot
+      - name: Run CRIU process snapshot e2e
+        run: |
+          out=$(sudo -E env "PATH=$PATH" ./scripts/e2e.sh)
+          echo "$out"
+          echo "$out" | grep -q "process snapshot: ok"
